@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/guamna_touch.c b/bsd/dev/guamna_touch.c
-index 6bd907b..f89f3e4 100644
+index 6bd907b..6e47f46 100644
 --- a/bsd/dev/guamna_touch.c
 +++ b/bsd/dev/guamna_touch.c
 @@ -27,6 +27,7 @@
@@ -600,27 +600,33 @@ index 6bd907b..f89f3e4 100644
  	gt_pin(6, 1, 0, 2);
  	gt_pin(7, 1, 0, 2);
  	gt_pin(71, 1, 0, 2);
-@@ -462,56 +941,93 @@ gt_thread(__unused void *arg, __unused wait_result_t wr_)
+@@ -462,56 +941,106 @@ gt_thread(__unused void *arg, __unused wait_result_t wr_)
  	if (!gt_se_init()) {
  		goto out;
  	}
--	/*
++	/* Found on the phone (0093 probe): chip select 0, SPI mode 3. */
++	wr(gt.se, SE_SPI_DEMUX, 0);
++	wr(gt.se, SE_SPI_CPHA, 1);
++	wr(gt.se, SE_SPI_CPOL, 1u << 2);
+ 	/*
 -	 * First probe (cs 3, mode 1) read all 0xff: nobody drives MISO. Try
 -	 * every chip select and the SPI modes, then the same after a touch
 -	 * reset pulse (vendor hx83102_pin_reset: low 20 ms, high 50 ms).
--	 */
++	 * LineageOS (himax_v3_mmi) boot order, display already on from ABL:
++	 * hx83102_chip_detect: TP reset pulse, wake read, sense off, IC ID;
++	 * himax_mcu_power_on_init: raw-out/sorting off, sense on (reset again);
++	 * ~2 s later the 0f work: upload, reload enable, sense on.
+ 	 */
 -	static const uint8_t modes[3][2] = { { 1, 0 }, { 1, 1 }, { 0, 0 } };   /* cpha, cpol */
 -	bool found = false;
 -	for (unsigned pass = 0; pass < 2 && !found && !gt.dead; pass++) {
 -		if (pass == 1) {
 -			uint32_t io = GT_PIN_RST * 0x1000u + 4u;
 -			wr(gt.tlmm, io, rd(gt.tlmm, io) & ~2u);
-+	/* Found on the phone (0093 probe): chip select 0, SPI mode 3. */
-+	wr(gt.se, SE_SPI_DEMUX, 0);
-+	wr(gt.se, SE_SPI_CPHA, 1);
-+	wr(gt.se, SE_SPI_CPOL, 1u << 2);
++	gt_reset_pulse();
 +	uint8_t wake = 0, id[4] = { 0 };
 +	(void)hx_read(0x13, &wake, 1);
++	(void)hx_sense_off();
 +	int e1 = hx_reg_read(0x900000d0u, id, 4);
 +	printf("GUAMNA TOUCH: IC ID err %d: %02x %02x %02x\n", e1, id[3], id[2], id[1]);
 +	sum("id %02x%02x%02x", id[3], id[2], id[1]);
@@ -634,7 +640,12 @@ index 6bd907b..f89f3e4 100644
 +		sum("no firmware");
 +		goto out;
 +	}
-+	int dsi = 1;
++	(void)hx_reg_write32(0x800204f4u, 0);                   /* power_on_init: raw out sel */
++	(void)hx_reg_write32(0x10007f04u, 0);                   /* sorting mode */
++	(void)hx_sense_on();
++	printf("GUAMNA TOUCH: power-on init done, upload in 2 s\n");
++	gt_sleep(2000);
++	int dsi = 0;                                            /* guamnatouchdsi=1: panel sleep cycle */
 +	(void)PE_parse_boot_argn("guamnatouchdsi", &dsi, sizeof(dsi));
 +	if (dsi) {
 +		/* panel to sleep before the upload (vendor: early unblank) */
