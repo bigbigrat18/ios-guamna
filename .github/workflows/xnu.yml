@@ -83,7 +83,19 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja
+          # Only what the image lacks; Intel has no Homebrew bottles any more (source builds took 20+ min)
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          missing=""
+          for t in jq cmake ninja; do command -v $t >/dev/null || missing="$missing $t"; done
+          bash -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' 2>/dev/null || missing="$missing bash"
+          [ -z "$missing" ] || brew install $missing
+          if ! command -v gum >/dev/null; then
+            arch=$(uname -m); [ "$arch" = x86_64 ] || arch=arm64
+            curl -fsSL "https://github.com/charmbracelet/gum/releases/download/v0.14.5/gum_0.14.5_Darwin_${arch}.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+            sudo install "$(find "$RUNNER_TEMP" -name gum -type f -perm -u+x | head -1)" /usr/local/bin/gum
+          fi
+          for t in jq gum cmake ninja bash; do echo "$t: $(command -v $t)"; done
+          bash --version | head -1
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
