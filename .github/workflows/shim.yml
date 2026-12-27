@@ -32,8 +32,8 @@ on:
       release:
         description: Name of the draft release holding boot.img (boot_source=draft)
         default: guamna-boot
-      kernel_release:
-        description: Optional draft release whose asset kernel.development.guamna replaces the latest xnu build (e.g. a binary-patched test kernel)
+      kernel_patch:
+        description: Optional script in tools/ run on the downloaded kernel (binary-patched test kernels, e.g. tools/patch-kernel-touch-zf.py)
         default: ""
   # Called by xnu.yml right after its GUAMNA build (same_run: kernel artifact of that run)
   workflow_call:
@@ -156,12 +156,6 @@ jobs:
         if: inputs.payload == 'kernel'
         run: |
           mkdir -p xnu/out shim/out
-          if [ -n "${{ inputs.kernel_release }}" ]; then
-            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.name == "${{ inputs.kernel_release }}") | .assets[] | select(.name == "kernel.development.guamna") | .id' | head -1)
-            [ -n "$id" ] || { echo "::error::no kernel.development.guamna in release ${{ inputs.kernel_release }}"; exit 1; }
-            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > xnu/out/kernel.development.guamna
-            echo "kernel from release ${{ inputs.kernel_release }}: $(sha256sum xnu/out/kernel.development.guamna)"
-          fi
           [ -f xnu/out/kernel.development.guamna ] && echo "kernel from this run ($GITHUB_RUN_ID)"
           [ -f xnu/out/kernel.development.guamna ] || for run in $(gh run list -R "$GITHUB_REPOSITORY" -w xnu.yml --status success -L 20 --json databaseId -q '.[].databaseId'); do
             if gh run download "$run" -R "$GITHUB_REPOSITORY" -n xnu-kernel-guamna -D xnu/out 2>/dev/null; then
@@ -169,6 +163,9 @@ jobs:
             fi
           done
           ls -l xnu/out/kernel.*.guamna
+          if [ -n "${{ inputs.kernel_patch }}" ]; then
+            python3 "${{ inputs.kernel_patch }}" xnu/out/kernel.development.guamna
+          fi
           python3 tools/mkadt.py shim/out/guamna.adt --board guamna
           python3 tools/mkpayload.py xnu/out/kernel.development.guamna shim/out/guamna.adt shim/out/payload.bin \
             --cmdline "${{ inputs.cmdline }}"
