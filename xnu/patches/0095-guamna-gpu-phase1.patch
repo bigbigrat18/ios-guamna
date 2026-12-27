@@ -1,0 +1,365 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -114,6 +114,7 @@ bsd/dev/sweet_usb.c			standard
+ bsd/dev/guamna_stubs.c			standard
+ bsd/dev/guamna_emmc.c			standard
+ bsd/dev/guamna_touch.c			standard
++bsd/dev/guamna_gpu.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/guamna_emmc.c b/bsd/dev/guamna_emmc.c
+--- a/bsd/dev/guamna_emmc.c
++++ b/bsd/dev/guamna_emmc.c
+@@ -56,6 +56,7 @@ extern void thread_deallocate(thread_t);
+ extern int hz;
+ extern void sweet_sample_start(void);
+ extern void guamna_touch_init(void);
++extern void guamna_gpu_init(void);
+ 
+ /* SDHCI registers (offsets from the "hc" region) */
+ #define SD_BLKSIZE_CNT  0x04    /* [15:0] block size, [31:16] block count */
+@@ -1180,6 +1181,7 @@ guamna_emmc_init(void)
+ 	guamna_log_start();
+ 	sweet_sample_start();
+ 	guamna_touch_init();
++	guamna_gpu_init();
+ 	return 0;
+ }
+ 
+diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
+new file mode 100644
+index 0000000..716e787
+--- /dev/null
++++ b/bsd/dev/guamna_gpu.c
+@@ -0,0 +1,329 @@
++/*
++ * GUAMNA GPU, phase 1: wake the Adreno 610 and hear it tick.
++ *
++ * SM4250/SM6115 ("bengal"): the Adreno 610 has no GMU (Linux: "qcom,adreno-gmu-wrapper"), and both
++ * its power domains hang on VDD_CX, the rail the SoC runs on anyway, so no RPM vote is needed to
++ * power it. Addresses and offsets: Linux arch/arm64/boot/dts/qcom/sm6115.dtsi (gpu@5900000,
++ * gmu@596a000, clock-controller@5990000), drivers/clk/qcom/gpucc-sm6115.c, gcc-sm6115.c.
++ *
++ * Boot-arg guamnagpu=N runs steps 1..N (default 0: nothing is touched):
++ *   1  reads   GCC's GPU clocks and the GPU clock controller as the boot loader left them
++ *   2  writes  the GPU's GCC clocks on (cfg ahb, GPLL0 votes, BIMC/MEMNOC/SNOC)
++ *   3  writes  the CX power domain on (GDSC 0x106c) and its clocks (ahb, cxo, cx_gmu at XO)
++ *   4  writes  the GX power domain on (BCR reset, IO clamp off, GDSC 0x100c), the 3D core's clock
++ *              at XO (19.2 MHz: slow, safe, no PLL)
++ *   5  reads   the 3D core: RBBM_STATUS and CP_ALWAYS_ON_COUNTER, which should count 19.2 MHz
++ * There is no chip-ID register on A6xx (the ID comes from the device tree); the counter ticking is
++ * the proof that the core is powered, clocked and reachable.
++ * guamnagpupanic=1 panics with a one-line summary at the end, so it stays on screen.
++ * A step says what it touches before touching it: if the phone hangs, the last line says where.
++ */
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++#include <stdarg.h>
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
++#include <kern/debug.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern kern_return_t thread_terminate(thread_t);
++extern void delay(int);
++extern uint64_t mach_absolute_time(void);
++extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
++
++#define GG_GCC_PA       0x01400000u
++#define GG_GPUCC_PA     0x05990000u
++#define GG_GPU_PA       0x05900000u     /* kgsl_3d0_reg_memory, 0x40000 */
++
++/* GCC (gcc-sm6115.c) */
++#define GCC_GPU_CFG_AHB_CBCR    0x36004
++#define GCC_GPU_MEMNOC_GFX_CBCR 0x3600c
++#define GCC_GPU_SNOC_DVM_CBCR   0x36018
++#define GCC_BIMC_GPU_AXI_CBCR   0x71154
++#define GCC_VOTE                0x79004 /* bit 15 gpu_gpll0, bit 16 gpu_gpll0_div */
++
++/* GPU_CC (gpucc-sm6115.c) */
++#define GPUCC_PLL0_MODE         0x0000
++#define GPUCC_PLL1_MODE         0x0100
++#define GPUCC_CXO_AON_CBCR      0x1004
++#define GPUCC_GX_BCR            0x1008
++#define GPUCC_GX_GDSCR          0x100c
++#define GPUCC_GFX3D_RCGR        0x101c
++#define GPUCC_GX_GFX3D_CBCR     0x1054
++#define GPUCC_GX_CXO_CBCR       0x1060
++#define GPUCC_CX_GDSCR          0x106c
++#define GPUCC_AHB_CBCR          0x1078
++#define GPUCC_CRC_AHB_CBCR      0x107c
++#define GPUCC_CX_SNOC_DVM_CBCR  0x108c
++#define GPUCC_CX_GMU_CBCR       0x1098
++#define GPUCC_CXO_CBCR          0x109c
++#define GPUCC_CX_GFX3D_CBCR     0x10a4
++#define GPUCC_GMU_RCGR          0x1120
++#define GPUCC_GX_CLAMP_IO       0x1508
++#define GPUCC_CX_GDS_HW_CTRL    0x1540
++#define GPUCC_SMMU_VOTE_CBCR    0x5000
++
++#define CBCR_ENABLE             (1u << 0)
++#define CBCR_FORCE_PERIPH_ON    (1u << 13)
++#define CBCR_FORCE_MEM_CORE_ON  (1u << 14)
++#define CBCR_OFF                (1u << 31)
++#define GDSC_SW_COLLAPSE        (1u << 0)
++#define GDSC_WAITS_MASK         0x00fff000u
++#define GDSC_WAITS              0x00222000u     /* en_rest 2, en_few 2, clk_dis 2 (gdsc.c) */
++#define GDSC_PWR_ON             (1u << 31)
++#define RCG_UPDATE              (1u << 0)
++#define RCG_ROOT_OFF            (1u << 31)
++
++/* 3D core, A6XX register words (a6xx.xml) */
++#define A6XX_RBBM_INT_0_STATUS  (4u * 0x0201)
++#define A6XX_RBBM_STATUS        (4u * 0x0210)
++#define A6XX_CP_ALWAYS_ON_LO    (4u * 0x0980)
++#define A6XX_CP_ALWAYS_ON_HI    (4u * 0x0981)
++
++static vm_offset_t gcc, gpucc, gpu;
++static char gg_sum[160];
++
++static uint32_t
++rd(vm_offset_t a)
++{
++	uint32_t v = *(volatile uint32_t *)a;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	return v;
++}
++
++static void
++wr(vm_offset_t a, uint32_t v)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)a = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++say(const char *what)
++{
++	printf("GUAMNA GPU: %s\n", what);
++	delay(300000);          /* let the line reach the screen before the access */
++}
++
++static void
++show(const char *block, vm_offset_t base, const char *name, uint32_t off)
++{
++	printf("GUAMNA GPU:   %s %s [%#x] = %#x\n", block, name, off, rd(base + off));
++}
++
++static bool
++wait_bits(vm_offset_t a, uint32_t mask, uint32_t want, int ms)
++{
++	for (int i = 0; i < ms * 10; i++) {
++		if ((rd(a) & mask) == want) {
++			return true;
++		}
++		delay(100);
++	}
++	return false;
++}
++
++static bool
++branch_on(vm_offset_t base, const char *name, uint32_t off, bool check)
++{
++	wr(base + off, rd(base + off) | CBCR_ENABLE);
++	bool ok = !check || wait_bits(base + off, CBCR_OFF, 0, 10);
++	printf("GUAMNA GPU:   %s on: %#x%s\n", name, rd(base + off), ok ? "" : " STILL OFF");
++	return ok;
++}
++
++static void
++rcg_to_xo(const char *name, uint32_t off)
++{
++	wr(gpucc + off + 4, 0);                         /* src_sel 0 = TCXO, no divider */
++	wr(gpucc + off, rd(gpucc + off) | RCG_UPDATE);
++	bool ok = wait_bits(gpucc + off, RCG_UPDATE, 0, 10);
++	printf("GUAMNA GPU:   %s -> XO: cmd %#x cfg %#x%s\n", name, rd(gpucc + off), rd(gpucc + off + 4),
++	    ok ? "" : " UPDATE STUCK");
++}
++
++static bool
++gdsc_on(const char *name, uint32_t gdscr, uint32_t status)
++{
++	uint32_t v = rd(gpucc + gdscr);
++	v = (v & ~GDSC_WAITS_MASK) | GDSC_WAITS;
++	wr(gpucc + gdscr, v & ~GDSC_SW_COLLAPSE);
++	bool ok = wait_bits(gpucc + status, GDSC_PWR_ON, GDSC_PWR_ON, 50);
++	printf("GUAMNA GPU:   %s gdsc: %#x (status %#x) %s\n", name, rd(gpucc + gdscr), rd(gpucc + status),
++	    ok ? "POWERED" : "DID NOT POWER UP");
++	return ok;
++}
++
++static void
++step1_read(void)
++{
++	say("1: read GCC's GPU clocks");
++	show("gcc", gcc, "gpu_cfg_ahb", GCC_GPU_CFG_AHB_CBCR);
++	show("gcc", gcc, "gpu_memnoc_gfx", GCC_GPU_MEMNOC_GFX_CBCR);
++	show("gcc", gcc, "gpu_snoc_dvm_gfx", GCC_GPU_SNOC_DVM_CBCR);
++	show("gcc", gcc, "bimc_gpu_axi", GCC_BIMC_GPU_AXI_CBCR);
++	show("gcc", gcc, "vote", GCC_VOTE);
++	if (rd(gcc + GCC_GPU_CFG_AHB_CBCR) & CBCR_OFF) {
++		say("1: gpu_cfg_ahb is off: switching it on before reading the GPU clock controller");
++		(void)branch_on(gcc, "gcc gpu_cfg_ahb", GCC_GPU_CFG_AHB_CBCR, true);
++	}
++	say("1: read the GPU clock controller (first access to the GPU's part of the SoC)");
++	show("gpucc", gpucc, "cx_gdscr", GPUCC_CX_GDSCR);
++	show("gpucc", gpucc, "cx_gds_hw_ctrl", GPUCC_CX_GDS_HW_CTRL);
++	show("gpucc", gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
++	show("gpucc", gpucc, "gx_clamp_io", GPUCC_GX_CLAMP_IO);
++	show("gpucc", gpucc, "gx_bcr", GPUCC_GX_BCR);
++	show("gpucc", gpucc, "pll0_mode", GPUCC_PLL0_MODE);
++	show("gpucc", gpucc, "pll1_mode", GPUCC_PLL1_MODE);
++	show("gpucc", gpucc, "gfx3d_rcg cmd", GPUCC_GFX3D_RCGR);
++	show("gpucc", gpucc, "gfx3d_rcg cfg", GPUCC_GFX3D_RCGR + 4);
++	show("gpucc", gpucc, "gmu_rcg cmd", GPUCC_GMU_RCGR);
++	show("gpucc", gpucc, "gmu_rcg cfg", GPUCC_GMU_RCGR + 4);
++	show("gpucc", gpucc, "ahb", GPUCC_AHB_CBCR);
++	show("gpucc", gpucc, "cxo", GPUCC_CXO_CBCR);
++	show("gpucc", gpucc, "cx_gmu", GPUCC_CX_GMU_CBCR);
++	show("gpucc", gpucc, "gx_cxo", GPUCC_GX_CXO_CBCR);
++	show("gpucc", gpucc, "gx_gfx3d", GPUCC_GX_GFX3D_CBCR);
++	show("gpucc", gpucc, "smmu_vote", GPUCC_SMMU_VOTE_CBCR);
++}
++
++static bool
++step2_gcc(void)
++{
++	say("2: GCC clocks of the GPU on");
++	wr(gcc + GCC_VOTE, rd(gcc + GCC_VOTE) | (1u << 15) | (1u << 16));
++	delay(10);
++	printf("GUAMNA GPU:   gcc vote %#x\n", rd(gcc + GCC_VOTE));
++	bool ok = branch_on(gcc, "gcc gpu_cfg_ahb", GCC_GPU_CFG_AHB_CBCR, true);
++	(void)branch_on(gcc, "gcc bimc_gpu_axi", GCC_BIMC_GPU_AXI_CBCR, false);
++	(void)branch_on(gcc, "gcc gpu_memnoc_gfx", GCC_GPU_MEMNOC_GFX_CBCR, false);
++	ok &= branch_on(gcc, "gcc gpu_snoc_dvm_gfx", GCC_GPU_SNOC_DVM_CBCR, true);
++	return ok;
++}
++
++static bool
++step3_cx(void)
++{
++	say("3: CX power domain on, then its clocks");
++	if (!gdsc_on("cx", GPUCC_CX_GDSCR, GPUCC_CX_GDS_HW_CTRL)) {
++		return false;
++	}
++	(void)branch_on(gpucc, "gpucc ahb", GPUCC_AHB_CBCR, true);
++	(void)branch_on(gpucc, "gpucc crc_ahb", GPUCC_CRC_AHB_CBCR, true);
++	(void)branch_on(gpucc, "gpucc cxo", GPUCC_CXO_CBCR, true);
++	(void)branch_on(gpucc, "gpucc cxo_aon", GPUCC_CXO_AON_CBCR, false);
++	rcg_to_xo("gmu_clk_src", GPUCC_GMU_RCGR);
++	(void)branch_on(gpucc, "gpucc cx_gmu", GPUCC_CX_GMU_CBCR, true);
++	(void)branch_on(gpucc, "gpucc cx_snoc_dvm", GPUCC_CX_SNOC_DVM_CBCR, true);
++	(void)branch_on(gpucc, "gpucc smmu_vote", GPUCC_SMMU_VOTE_CBCR, false);
++	return true;
++}
++
++static bool
++step4_gx(void)
++{
++	say("4: GX (3D core) power domain on, its clock at XO");
++	wr(gpucc + GPUCC_GX_BCR, 1);
++	delay(10);
++	wr(gpucc + GPUCC_GX_BCR, 0);
++	delay(10);
++	wr(gpucc + GPUCC_GX_CLAMP_IO, rd(gpucc + GPUCC_GX_CLAMP_IO) & ~1u);
++	if (!gdsc_on("gx", GPUCC_GX_GDSCR, GPUCC_GX_GDSCR)) {
++		return false;
++	}
++	(void)branch_on(gpucc, "gpucc gx_cxo", GPUCC_GX_CXO_CBCR, true);
++	rcg_to_xo("gfx3d_clk_src", GPUCC_GFX3D_RCGR);
++	wr(gpucc + GPUCC_GX_GFX3D_CBCR, rd(gpucc + GPUCC_GX_GFX3D_CBCR) | CBCR_FORCE_MEM_CORE_ON | CBCR_FORCE_PERIPH_ON);
++	bool ok = branch_on(gpucc, "gpucc gx_gfx3d", GPUCC_GX_GFX3D_CBCR, true);
++	(void)branch_on(gpucc, "gpucc cx_gfx3d", GPUCC_CX_GFX3D_CBCR, true);
++	return ok;
++}
++
++static bool
++step5_core(void)
++{
++	say("5: read the 3D core (first words from the Adreno itself)");
++	uint32_t st = rd(gpu + A6XX_RBBM_STATUS), irq = rd(gpu + A6XX_RBBM_INT_0_STATUS);
++	printf("GUAMNA GPU:   rbbm_status %#x int0 %#x\n", st, irq);
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	uint32_t c0 = rd(gpu + A6XX_CP_ALWAYS_ON_LO), hi = rd(gpu + A6XX_CP_ALWAYS_ON_HI);
++	delay(10000);
++	uint32_t c1 = rd(gpu + A6XX_CP_ALWAYS_ON_LO);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	uint32_t hz = ns ? (uint32_t)((uint64_t)(c1 - c0) * 1000000000ull / ns) : 0;
++	bool alive = hz > 18000000 && hz < 20500000;
++	printf("GUAMNA GPU:   cp_always_on %#x:%#x -> %#x: %u Hz: %s\n", hi, c0, c1, hz,
++	    alive ? "THE ADRENO 610 IS ALIVE" : (c1 != c0 ? "counting, but not 19.2 MHz" : "not counting"));
++	snprintf(gg_sum, sizeof(gg_sum), "rbbm %#x aon %u Hz %s", st, hz, alive ? "ALIVE" : "?");
++	return alive;
++}
++
++static void
++gg_thread(void *arg, wait_result_t wr_unused __unused)
++{
++	int steps = (int)(uintptr_t)arg, stop = 0, at = 0;
++	bool ok = true;
++
++	(void)PE_parse_boot_argn("guamnagpupanic", &stop, sizeof(stop));
++	snprintf(gg_sum, sizeof(gg_sum), "not started");
++	gcc = ml_io_map(GG_GCC_PA, 0x80000);
++	gpucc = ml_io_map(GG_GPUCC_PA, 0x9000);
++	gpu = ml_io_map(GG_GPU_PA, 0x40000);
++	printf("GUAMNA GPU: Adreno 610 phase 1, steps 1..%d\n", steps);
++	if (steps >= 1) {
++		at = 1;
++		step1_read();
++	}
++	if (ok && steps >= 2) {
++		at = 2;
++		ok = step2_gcc();
++	}
++	if (ok && steps >= 3) {
++		at = 3;
++		ok = step3_cx();
++	}
++	if (ok && steps >= 4) {
++		at = 4;
++		ok = step4_gx();
++	}
++	if (ok && steps >= 5) {
++		at = 5;
++		ok = step5_core();
++	} else if (!ok) {
++		snprintf(gg_sum, sizeof(gg_sum), "stopped in step %d", at);
++	}
++	printf("GUAMNA GPU: done (step %d, %s): %s\n", at, ok ? "ok" : "FAILED", gg_sum);
++	if (stop) {
++		panic("GUAMNA GPU: step %d %s: %s", at, ok ? "ok" : "FAILED", gg_sum);
++	}
++	thread_terminate(current_thread());
++}
++
++void guamna_gpu_init(void);
++void
++guamna_gpu_init(void)
++{
++	static bool started;
++	int steps = 0;
++	thread_t thread;
++
++	if (started) {
++		return;
++	}
++	started = true;
++	(void)PE_parse_boot_argn("guamnagpu", &steps, sizeof(steps));
++	if (steps <= 0) {
++		return;
++	}
++	if (kernel_thread_start(gg_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_GUAMNA */
