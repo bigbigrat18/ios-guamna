@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/guamna_touch.c b/bsd/dev/guamna_touch.c
-index 6bd907b..6e47f46 100644
+index 6bd907b..2ff36e3 100644
 --- a/bsd/dev/guamna_touch.c
 +++ b/bsd/dev/guamna_touch.c
 @@ -27,6 +27,7 @@
@@ -46,13 +46,14 @@ index 6bd907b..6e47f46 100644
  }
  
  /* Himax bus read: F3 cmd 00, then n bytes, one CS assertion. */
-@@ -402,37 +411,516 @@ hx_read(uint8_t cmd, uint8_t *data, unsigned n)
+@@ -402,37 +411,558 @@ hx_read(uint8_t cmd, uint8_t *data, unsigned n)
  	return err;
  }
  
 -/* AHB register read, 4 bytes (vendor himax_mcu_register_read, burst off). */
 +/* burst mode: 0x13 = 0x31 (continuous), 0x0D = 0x10 | auto-increment-4 */
-+static int
+ static int
+-hx_reg_read(uint32_t addr, uint8_t out[4])
 +hx_burst(bool incr4)
 +{
 +	int err = hx_write1(0x13, 0x31);
@@ -63,8 +64,7 @@ index 6bd907b..6e47f46 100644
 +}
 +
 +/* AHB register read (vendor himax_mcu_register_read). */
- static int
--hx_reg_read(uint32_t addr, uint8_t out[4])
++static int
 +hx_reg_read(uint32_t addr, uint8_t *out, unsigned n)
  {
 -	uint8_t v;
@@ -76,16 +76,24 @@ index 6bd907b..6e47f46 100644
 +	int err = hx_burst(n > 4);
 +	if (!err) {
 +		err = hx_write(0x00, a, 4);
-+	}
+ 	}
+-	v = 0x10;
+-	if ((err = hx_write(0x0d, &v, 1))) {
+-		return err;
 +	if (!err) {
 +		err = hx_write1(0x0c, 0x00);
 +	}
 +	if (!err) {
 +		err = hx_read(0x08, out, n);
-+	}
+ 	}
+-	if ((err = hx_write(0x00, a, 4))) {
+-		return err;
 +	if (n > 4) {
 +		(void)hx_burst(false);
-+	}
+ 	}
+-	v = 0x00;
+-	if ((err = hx_write(0x0c, &v, 1))) {
+-		return err;
 +	return err;
 +}
 +
@@ -96,10 +104,7 @@ index 6bd907b..6e47f46 100644
 +	int err = hx_reg_read(addr, b, 4);
 +	if (errp && err) {
 +		*errp = err;
- 	}
--	v = 0x10;
--	if ((err = hx_write(0x0d, &v, 1))) {
--		return err;
++	}
 +	return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
 +}
 +
@@ -120,9 +125,7 @@ index 6bd907b..6e47f46 100644
 +		err = hx_write(0x00, buf, c + 4);
 +		done += c;
 +		delay(100);
- 	}
--	if ((err = hx_write(0x00, a, 4))) {
--		return err;
++	}
 +	return err;
 +}
 +
@@ -163,10 +166,7 @@ index 6bd907b..6e47f46 100644
 +		for (int j = 0; j < 32; j++) {
 +			crc = (crc & 1u) ? ((crc >> 1) & 0x7fffffffu) ^ 0x82f63b78u : (crc >> 1) & 0x7fffffffu;
 +		}
- 	}
--	v = 0x00;
--	if ((err = hx_write(0x0c, &v, 1))) {
--		return err;
++	}
 +	return crc;
 +}
 +
@@ -259,6 +259,42 @@ index 6bd907b..6e47f46 100644
 +	}
 +	sum("reload to active fail");
 +	return false;
++}
++
++/*
++ * Zero-flash sense on, as the working mainline HX83102J SPI zero-flash driver
++ * (richardbwest/linux-lenovo-tb350fu himax_hx83102j_spi.c, stock FlashMode=1
++ * path): raw-out/sorting off, flash reload DISABLED (0x9AA9: there is no
++ * flash), clear fw stop, clear the safe-mode password, reload to active, wait
++ * 150 ms. No reset pin after the upload.
++ */
++static int hx_zf = 1;
++
++static bool
++hx_sense_on_zf(void)
++{
++	int err = 0;
++	(void)hx_reg_write32(0x800204f4u, 0);                   /* raw out sel (hx83102d) */
++	(void)hx_reg_write32(0x10007f04u, 0);                   /* sorting mode */
++	(void)hx_reg_write32(0x10007f00u, 0x9aa9);              /* flash reload disable */
++	(void)hx_reg_write32(0x9000005cu, 0);
++	gt_sleep(10);
++	(void)hx_write1(0x31, 0);
++	(void)hx_write1(0x32, 0);
++	bool ok = false;
++	for (int i = 0; i < 10 && !ok; i++) {
++		(void)hx_reg_write32(0x90000048u, 0xec);
++		gt_sleep(2);
++		ok = (hx_reg_read32(0x90000048u, &err) & 0xffff) == 0x01ec;
++	}
++	gt_sleep(150);
++	uint32_t central = hx_reg_read32(0x900000a8u, &err), st = hx_reg_read32(0x900000f8u, &err);
++	uint32_t f00 = hx_reg_read32(0x10007f00u, &err), f04 = hx_reg_read32(0x10007f04u, &err);
++	uint32_t fwv = hx_reg_read32(0x10007004u, &err);
++	printf("GUAMNA TOUCH: zf sense on: reload %s central %#x fw_state %#x f00 %#x f04 %#x fwver %#x\n",
++	    ok ? "ok" : "FAIL", central, st, f00, f04, fwv);
++	sum("zf %d c%#x s%#x v%#x", ok, central, st, fwv);
++	return ok;
 +}
 +
 +static const uint8_t *
@@ -359,6 +395,9 @@ index 6bd907b..6e47f46 100644
 +	if (!hx_sense_off()) {
 +		return false;
 +	}
++	if (hx_zf) {
++		(void)hx_reg_write32(0x10007f00u, 0x9aa9);      /* no flash: never reload from it */
++	}
 +	memset(hx_cfg, 0, sizeof(hx_cfg));
 +	for (unsigned pass = 0; pass < 2; pass++) {
 +		for (unsigned i = 1; i < parts; i++) {
@@ -443,6 +482,9 @@ index 6bd907b..6e47f46 100644
 +	(void)hx_reg_write32(0x800204f4u, 0);                   /* hx83102d raw_out_sel */
 +	(void)hx_reg_write32(0x10007f04u, 0);                   /* sorting_mode_en */
 +	(void)hx_reg_write32(0x10007294u, 1);                   /* set frame */
++	if (hx_zf) {
++		return hx_sense_on_zf();
++	}
 +	(void)hx_reg_write32(0x10007f00u, 0);                   /* flash reload enable (vendor reload_disable(0)) */
 +	return hx_sense_on();
 +}
@@ -581,7 +623,7 @@ index 6bd907b..6e47f46 100644
  	gt_sleep(delay_s * 1000u);
  
  	gt.gcc = ml_io_map(GT_GCC_PA, 0x80000);
-@@ -442,18 +930,9 @@ gt_thread(__unused void *arg, __unused wait_result_t wr_)
+@@ -442,18 +972,9 @@ gt_thread(__unused void *arg, __unused wait_result_t wr_)
  		printf("GUAMNA TOUCH: MMIO map failed\n");
  		goto out;
  	}
@@ -600,7 +642,7 @@ index 6bd907b..6e47f46 100644
  	gt_pin(6, 1, 0, 2);
  	gt_pin(7, 1, 0, 2);
  	gt_pin(71, 1, 0, 2);
-@@ -462,56 +941,106 @@ gt_thread(__unused void *arg, __unused wait_result_t wr_)
+@@ -462,56 +983,107 @@ gt_thread(__unused void *arg, __unused wait_result_t wr_)
  	if (!gt_se_init()) {
  		goto out;
  	}
@@ -623,6 +665,7 @@ index 6bd907b..6e47f46 100644
 -		if (pass == 1) {
 -			uint32_t io = GT_PIN_RST * 0x1000u + 4u;
 -			wr(gt.tlmm, io, rd(gt.tlmm, io) & ~2u);
++	(void)PE_parse_boot_argn("guamnatouchzf", &hx_zf, sizeof(hx_zf));
 +	gt_reset_pulse();
 +	uint8_t wake = 0, id[4] = { 0 };
 +	(void)hx_read(0x13, &wake, 1);
