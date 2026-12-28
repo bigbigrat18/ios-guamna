@@ -1,0 +1,308 @@
+diff -ruN a/bsd/dev/guamna_emmc.c b/bsd/dev/guamna_emmc.c
+--- a/bsd/dev/guamna_emmc.c	2026-12-28 19:16:29.122260367 +0000
++++ b/bsd/dev/guamna_emmc.c	2026-12-28 19:16:29.140783770 +0000
+@@ -1285,6 +1285,32 @@
+ static int sweet_log_chan;
+ static uint32_t sweet_log_secs = SWEET_LOG_SECS;
+ 
++/* For the USB serial log (bsd/dev/sweet_usb.c): bytes from *pos on, at most max. */
++uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
++
++uint32_t
++sweet_log_copy(uint64_t *pos, char *out, uint32_t max)
++{
++	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
++	if (total - *pos > SWEET_LOG_SIZE) {
++		*pos = total - SWEET_LOG_SIZE;
++	}
++	uint32_t n = (uint32_t)MIN((uint64_t)max, total - *pos);
++	for (uint32_t i = 0; i < n; i++) {
++		out[i] = sweet_log_ring[(*pos + i) % SWEET_LOG_SIZE];
++	}
++	*pos += n;
++	return n;
++}
++
++uint64_t sweet_log_position(void);
++
++uint64_t
++sweet_log_position(void)
++{
++	return os_atomic_load(&sweet_log_total, relaxed);
++}
++
+ void sweet_log_append(const char *c, int size);
+ 
+ void
+@@ -1362,6 +1388,10 @@
+ 	uint32_t on = 1;
+ 	thread_t thread;
+ 
++	{
++		extern void sweet_usb_probe(void);
++		sweet_usb_probe();      /* boot-arg sweetusb=3: the console log as a USB serial port */
++	}
+ 	PE_parse_boot_argn("sweetlog", &on, sizeof(on));
+ 	if (!on || !se.writable || se.nsect / LOG_SPB < 2 * SWEET_LOG_BLOCKS) {
+ 		return;
+diff -ruN a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c	2026-12-28 19:16:29.122233539 +0000
++++ b/bsd/dev/sweet_usb.c	2026-12-28 19:16:29.141331568 +0000
+@@ -10,7 +10,7 @@
+  * DWC3 / PHY register blocks only when the GCC status registers say their
+  * power domain and clocks are on (an access to a gated block would hang).
+  */
+-#if defined(ARM64_BOARD_CONFIG_SWEET) && !defined(ARM64_BOARD_CONFIG_GUAMNA)
++#if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/clock.h>
+@@ -42,6 +42,35 @@
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ 
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++/*
++ * guamna (SM4250 = SM6115 "bengal"): Linux gcc-sm6115.c and sm6115.dtsi. DWC3 at 0x04e00000
++ * (high speed here), QSCRATCH at 0x04ef8800, QUSB2 PHY at 0x01613000. Mode sweetusb=3: a CDC-ACM
++ * serial port that streams the console log (Windows' usbser needs no driver).
++ */
++#define GCC_PA                  0x01400000
++#define GCC_SIZE                0x001f0000
++#define GCC_USB30_PRIM_GDSCR    0x1a004         /* bit 31: power on */
++#define CBCR_CLK_OFF            (1u << 31)
++
++static const struct {
++	const char *name;
++	uint32_t    off;
++} usb_cbcr[] = {
++	{ "master", 0x1a010 },
++	{ "sleep", 0x1a014 },
++	{ "utmi", 0x1a018 },
++	{ "cfg-noc-axi", 0x1a084 },
++	{ "sys-noc-axi", 0x1a080 },
++	{ "ahb2phy", 0x1d008 },
++	{ "clkref", 0x9f000 },
++};
++
++#define DWC3_PA                 0x04e00000
++#define DWC3_SIZE               0x0000d000
++#define QUSB2_PA                0x01613000
++#define QUSB2_SIZE              0x00000400
++#else
+ #define GCC_PA                  0x00100000
+ #define GCC_SIZE                0x00090000
+ #define GCC_USB30_PRIM_GDSCR    0x0f004         /* bit 31: power on */
+@@ -65,6 +94,7 @@
+ #define QUSB2_PA                0x088e2000
+ #define QUSB2_SIZE              0x00000400
+ 
++#endif
+ static uint32_t
+ usb_rd(vm_offset_t base, uint32_t off)
+ {
+@@ -81,6 +111,9 @@
+ 	bool clocks_on = true;
+ 
+ 	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device */
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++	enabled = 0;                    /* guamna: off unless asked for (3: serial log) */
++#endif
+ 	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
+ 	if (!enabled) {
+ 		return;
+@@ -119,6 +152,9 @@
+ 	if (enabled >= 2) {
+ 		sweet_usb_gadget_start(dwc);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++	return;                         /* (QUSB2 v1 here: other register offsets) */
++#endif
+ 	if (cbcr[5] & CBCR_CLK_OFF) {
+ 		printf("SWEET USB: ahb2phy clock off; QUSB2 PHY not read\n");
+ 		return;
+@@ -167,7 +203,11 @@
+  * session; Linux dwc3-qcom forces that in software when the charger
+  * reports a cable (dwc3_qcom_vbus_override_enable).
+  */
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++#define QSCRATCH_PA             0x04ef8800
++#else
+ #define QSCRATCH_PA             0x0a6f8800
++#endif
+ #define QSCRATCH_HS_PHY_CTRL    0x10
+ #define   UTMI_OTG_VBUS_VALID   (1u << 20)
+ #define   SW_SESSVLD_SEL        (1u << 28)
+@@ -333,6 +373,32 @@
+  * and macOS drive without extra drivers. VID 0x1209 / PID 0x0001 =
+  * pid.codes test ID, not a product.
+  */
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++/*
++ * CDC-ACM (a serial port), as a composite device with an interface association so that
++ * Windows 10/11 loads usbser.sys by itself; Linux cdc_acm and macOS too. pid.codes test VID.
++ */
++static const uint8_t ud_acm_dev_desc[18] = {
++	18, 1, 0x00, 0x02, 0xef, 0x02, 0x01, 64,
++	0x09, 0x12, 0x02, 0x00, 0x00, 0x01, 1, 2, 3, 1,
++};
++static const uint8_t ud_acm_cfg_desc[75] = {
++	9, 2, 75, 0, 2, 1, 0, 0x80, 250,                /* config: 2 interfaces, 500 mA */
++	8, 0x0b, 0, 2, 0x02, 0x02, 0x01, 0,             /* interface association: 0-1, CDC ACM */
++	9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 0,             /* comm interface 0: CDC ACM, 1 endpoint */
++	5, 0x24, 0x00, 0x10, 0x01,                      /* header, CDC 1.10 */
++	5, 0x24, 0x01, 0x00, 1,                         /* call management: data interface 1 */
++	4, 0x24, 0x02, 0x02,                            /* ACM: line coding + control line state */
++	5, 0x24, 0x06, 0, 1,                            /* union: control 0, data 1 */
++	7, 5, 0x82, 0x03, 16, 0, 9,                     /* ep 0x82 interrupt IN */
++	9, 4, 1, 0, 2, 0x0a, 0x00, 0x00, 0,             /* data interface 1: two bulk endpoints */
++	7, 5, 0x81, 0x02, 0x00, 0x02, 0,                /* ep 0x81 bulk IN, 512 */
++	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
++};
++static uint8_t ud_line_coding[7] = { 0x00, 0xc2, 0x01, 0x00, 0, 0, 8 };    /* 115200 8N1 (ignored) */
++static bool ud_acm;                                     /* sweetusb=3 */
++static bool ud_dtr;                                     /* the host has the port open */
++#endif
+ static const uint8_t ud_dev_desc[18] = {
+ 	18, 1, 0x00, 0x02, 0x02, 0x00, 0x00, 64,
+ 	0x09, 0x12, 0x01, 0x00, 0x00, 0x01, 1, 2, 3, 1,
+@@ -351,7 +417,11 @@
+ };
+ /* The host side's MAC (ECM iMACAddress); the phone's own is ..:02 */
+ static const char *const ud_strings[] = {
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++	NULL, "ios-guamna", "iOS guamna kernel log", "0002", "02005E77EE01",
++#else
+ 	NULL, "ios-sweet", "Sweet iOS (USB Ethernet)", "0001", "02005E77EE01",
++#endif
+ };
+ static const uint8_t ud_phone_mac[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x5e, 0x77, 0xee, 0x02 };
+ 
+@@ -430,6 +500,27 @@
+ 
+ 	printf("SWEET USB: setup %02x %02x %04x %04x len %u\n", type, req, value, index, length);
+ 	ud.data_in = (type & 0x80) != 0;
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++	if (ud_acm && (type & 0x60) == 0x20) {
++		if (req == 0x21 && ud.data_in) {                /* GET_LINE_CODING */
++			memcpy(data, ud_line_coding, sizeof(ud_line_coding));
++			n = sizeof(ud_line_coding);
++		} else if (req == 0x22) {                       /* SET_CONTROL_LINE_STATE: bit 0 DTR */
++			ud_dtr = (value & 1) != 0;
++			printf("SWEET USB: serial port %s by the host\n", ud_dtr ? "opened" : "closed");
++		} else if (req == 0x20 && !ud.data_in) {        /* SET_LINE_CODING: taken, not used */
++		} else {
++			ok = (length == 0);
++		}
++	} else if (ud_acm && (type & 0x60) == 0 && req == 6) {   /* GET_DESCRIPTOR */
++		switch (value >> 8) {
++		case 1: memcpy(data, ud_acm_dev_desc, sizeof(ud_acm_dev_desc)); n = sizeof(ud_acm_dev_desc); break;
++		case 2: memcpy(data, ud_acm_cfg_desc, sizeof(ud_acm_cfg_desc)); n = sizeof(ud_acm_cfg_desc); break;
++		case 3: n = ud_string(value & 0xff, data); ok = n != 0; break;
++		default: ok = false; break;
++		}
++	} else
++#endif
+ 	if ((type & 0x60) == 0x20) {    /* class request (e.g. SET_ETHERNET_PACKET_FILTER) */
+ 		ok = (length == 0);
+ 	} else if ((type & 0x60) != 0) {
+@@ -734,6 +825,12 @@
+ 		return;
+ 	}
+ 	if (ep == EP_TX && type == 1) {
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++		if (ud_acm) {
++			ud.tx_busy = false;     /* (the log thread starts the next one) */
++			return;
++		}
++#endif
+ 		lck_mtx_lock(ud.lock);
+ 		ud.tx_busy = false;
+ 		ud_tx_kick_locked();
+@@ -848,12 +945,60 @@
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++/*
++ * sweetusb=3: the console log, from the start of the 4 MiB ring (guamna_emmc.c), into the bulk IN
++ * endpoint, one transfer of up to 2 KiB at a time; whatever the host has not read yet waits in the
++ * ring. A transfer of a whole number of 512-byte packets would need a zero-length packet after it,
++ * so such a one is sent a byte short and the byte goes first in the next. Nothing here prints.
++ */
++static void
++ud_acm_log_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	static char pend[UD_FRAME_MAX];
++	uint32_t plen = 0;
++	uint64_t pos = 0;
++
++	for (;;) {
++		if (!ud.configured || ud.tx_busy) {
++			ud_sleep_ms(ud.configured ? 2 : 50);
++			continue;
++		}
++		plen += sweet_log_copy(&pos, pend + plen, UD_FRAME_MAX - 1 - plen);
++		if (plen == 0) {
++			ud_sleep_ms(20);
++			continue;
++		}
++		uint32_t send = plen;
++		if ((send % 512) == 0) {
++			send--;
++		}
++		if (send == 0) {
++			ud_sleep_ms(20);
++			continue;
++		}
++		memcpy((void *)(ud.dma + UD_TX), pend, send);
++		memmove(pend, pend + send, plen - send);
++		plen -= send;
++		ud.tx_busy = true;
++		ud_start_trb(EP_TX, UD_TRB_TX, UD_TX, send, TRBCTL_NORMAL);
++	}
++}
++#endif
++
+ static void
+ sweet_usb_gadget_start(vm_offset_t dwc)
+ {
+ 	thread_t thread;
+ 
+ 	ud.dwc = dwc;
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++	{
++		int mode = 0;
++		PE_parse_boot_argn("sweetusb", &mode, sizeof(mode));
++		ud_acm = mode == 3;
++	}
++#endif
+ 	if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		printf("SWEET USB: no DMA memory\n");
+@@ -864,6 +1009,9 @@
+ 		return;
+ 	}
+ 	ud.dma_pa = ptoa_64(pn);
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++	if (!ud_acm)
++#endif
+ 	ud_if_create();
+ 
+ 	/* Device controller soft reset (PHY and global setup stay as ABL left them). */
+@@ -922,6 +1070,15 @@
+ 	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++	if (ud_acm) {
++		if (kernel_thread_start(ud_acm_log_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		}
++		printf("SWEET USB: serial log port running (CDC-ACM 1209:0002)\n");
++		return;
++	}
++#endif
+ 	int livelog = 1;
+ 	PE_parse_boot_argn("sweetusblog", &livelog, sizeof(livelog));
+ 	if (livelog && ud.ifp != NULL && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
