@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    if: inputs.job != 'gputest'
+    if: inputs.job == 'mesa'
     runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","macOS","ARM64","guamna-mac"]') || inputs.runner }}
     timeout-minutes: 90
     env:
@@ -195,4 +195,8 @@ jobs:
           for a in ${{ inputs.crash }}; do
             echo "== $a"
             ipsw dyld a2s "$C" "$a" 2>&1 | tail -3
+          done
+          for a in ${{ inputs.crash }}; do
+            echo "== dump $a"
+            ipsw dyld dump "$C" "$(printf '0x%x' $(( a - 0x100 )))" --size 0x180 2>&1 | tail -30
           done
