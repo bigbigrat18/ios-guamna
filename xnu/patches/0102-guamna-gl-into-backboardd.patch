@@ -1,0 +1,179 @@
+diff -ruN a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
+--- a/bsd/dev/guamna_gpu.c	2026-12-28 18:52:06.678799466 +0000
++++ b/bsd/dev/guamna_gpu.c	2026-12-28 18:52:06.709530359 +0000
+@@ -1976,6 +1976,8 @@
+ 	return error;
+ }
+ 
++static int gf_dropped;
++
+ static void
+ gf_drop(void)
+ {
+@@ -1983,6 +1985,11 @@
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	int done = 0, failed = 0;
+ 
++	if (gf_dropped) {
++		return;
++	}
++	gf_dropped = 1;
++
+ 	if (SecureDTLookupEntry(NULL, "/guamna-files", &node) != kSuccess) {
+ 		printf("GUAMNA FILES: none in this boot image\n");
+ 		return;
+@@ -2027,6 +2034,47 @@
+ 	printf("GUAMNA FILES: %d written, %d failed\n", done, failed);
+ }
+ 
++/*
++ * Boot-arg guamnagl=1: CoreAnimation's window server draws with the GPU. backboardd is started with
++ * DYLD_INSERT_LIBRARIES=/guamna/lib/libguamna-gl.dylib (HakiOS's EAGLContext stand-in over Mesa,
++ * gpu/eagl), and AMFI's answer to dyld's policy question allows inserted libraries
++ * (sweet_amfi.c). The boot image's files are written before backboardd's first start, so the
++ * library is there on the first boot that carries it.
++ */
++static int gl_on = -1;
++
++bool guamna_gl_on(void);
++bool
++guamna_gl_on(void)
++{
++	if (gl_on < 0) {
++		uint32_t v = 0;
++		(void)PE_parse_boot_argn("guamnagl", &v, sizeof(v));
++		gl_on = v != 0;
++		if (gl_on) {
++			printf("GUAMNA GL: backboardd gets /guamna/lib/libguamna-gl.dylib (guamnagl=1)\n");
++		}
++	}
++	return gl_on != 0;
++}
++
++bool guamna_exec_inject(const char *name, size_t len, char *out, size_t room);
++bool
++guamna_exec_inject(const char *name, size_t len, char *out, size_t room)
++{
++	static const char env[] = "DYLD_INSERT_LIBRARIES=/guamna/lib/libguamna-gl.dylib";
++	static uint32_t said;
++
++	if (!guamna_gl_on() || name == NULL || len != 10 || strncmp(name, "backboardd", 10) != 0 || room < sizeof(env)) {
++		return false;
++	}
++	strlcpy(out, env, room);
++	if (said++ < 8) {
++		printf("GUAMNA GL: backboardd started with %s\n", env);
++	}
++	return true;
++}
++
+ void guamna_exec_redirect(char *path, size_t room);
+ void
+ guamna_exec_redirect(char *path, size_t room)
+@@ -2035,6 +2083,12 @@
+ 	static int state;               /* 0 not yet looked, 1 armed, 2 done or off */
+ 	static const char run[] = "/guamna/bin/guamna-run";
+ 
++	if (!gf_dropped && guamna_gl_on()) {
++		size_t n = strlen(path);
++		if (n >= 11 && strcmp(path + n - 11, "/backboardd") == 0) {
++			gf_drop();
++		}
++	}
+ 	if (state == 2) {
+ 		return;
+ 	}
+diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c	2026-12-28 18:52:06.680303343 +0000
++++ b/bsd/kern/kern_exec.c	2026-12-28 18:52:06.710154519 +0000
+@@ -5748,6 +5748,28 @@
+ 		imgp->ip_envc++;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++	/* guamnagl=1: one more variable for the window server (bsd/dev/guamna_gpu.c) */
++	{
++		extern bool guamna_exec_inject(const char *name, size_t len, char *out, size_t room);
++		char inject[96];
++
++		if (imgp->ip_ndp != NULL && guamna_exec_inject(imgp->ip_ndp->ni_cnd.cn_nameptr,
++		    (size_t)imgp->ip_ndp->ni_cnd.cn_namelen, inject, sizeof(inject))) {
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++		}
++	}
++#endif
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+diff -ruN a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c	2026-12-28 18:52:06.680614851 +0000
++++ b/bsd/kern/sweet_amfi.c	2026-12-28 18:52:06.710344600 +0000
+@@ -367,6 +367,48 @@
+ 
+ static mac_policy_handle_t sweet_amfi_mac_handle;
+ 
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++/*
++ * guamnagl=1 (bsd/dev/guamna_gpu.c): a policy named "AMFI" answers dyld's question 0x5a ("check
++ * dyld policy": { flags in, pointer to flags out }) with everything allowed, inserted libraries
++ * included, so the window server takes /guamna/lib/libguamna-gl.dylib. Every other AMFI call gets
++ * ENOPOLICY, what user space got before there was a policy of that name; without guamnagl, 0x5a too.
++ */
++extern bool guamna_gl_on(void);
++
++static int
++guamna_amfi_syscall(__unused struct proc *p, int call, user_addr_t arg)
++{
++	struct {
++		uint64_t    input_flags;
++		user_addr_t output_flags;
++	} args;
++	uint64_t flags = 0x1ffULL;
++	int error;
++
++	if (call != 0x5a || !guamna_gl_on()) {
++		return ENOPOLICY;
++	}
++	error = copyin(arg, &args, sizeof(args));
++	if (error == 0) {
++		error = copyout(&flags, args.output_flags, sizeof(flags));
++	}
++	return error;
++}
++
++static const struct mac_policy_ops guamna_amfi_mac_ops = {
++	.mpo_policy_syscall = guamna_amfi_syscall,
++};
++
++static struct mac_policy_conf guamna_amfi_mac_conf = {
++	.mpc_name = "AMFI",
++	.mpc_fullname = "guamna: dyld policy for the window server's GL library",
++	.mpc_ops = &guamna_amfi_mac_ops,
++};
++
++static mac_policy_handle_t guamna_amfi_mac_handle;
++#endif
++
+ /* Called from bsd_init once MAC policies can register, before any exec. */
+ void sweet_amfi_policy_register(void);
+ 
+@@ -379,5 +421,9 @@
+ 	error = mac_policy_register(&sweet_sandbox_mac_conf, &sweet_sandbox_mac_handle, NULL);
+ 	printf("SWEET Sandbox: permissive policy %s (%d)\n",
+ 	    error ? "NOT registered" : "registered", error);
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++	error = mac_policy_register(&guamna_amfi_mac_conf, &guamna_amfi_mac_handle, NULL);
++	printf("GUAMNA AMFI: dyld policy %s (%d)\n", error ? "NOT registered" : "registered", error);
++#endif
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
