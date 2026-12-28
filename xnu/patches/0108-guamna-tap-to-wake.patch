@@ -1,0 +1,54 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -354,6 +354,14 @@
+ }
+ 
+ #if defined(ARM64_BOARD_CONFIG_GUAMNA)
++/* For the touch driver's tap to wake (guamna_touch.c): backboardd has put the display to sleep. */
++extern "C" int
++sweet_display_off(void)
++{
++	AppleCLCD *fb = gSweetCLCD;
++	return fb != NULL && fb->fPowerOff;
++}
++
+ /*
+  * For the GPU service (HakiosGPU.cpp, request 0x7f "show", root only): a picture of BGRA pixels in the
+  * middle of the panel, over iOS's frames, until a second after the last call.
+--- a/bsd/dev/guamna_touch.c
++++ b/bsd/dev/guamna_touch.c
+@@ -838,9 +838,34 @@
+ /* Panel (720x1600) -> sweet_hid_touch coordinates (1080x2400 panel inside 1125x2436). */
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ 
++extern void sweet_hid_key(int key, int down);
++extern int sweet_display_off(void);
++
++/*
++ * Tap to wake (an iPhone X's always-on processor does this): a finger put down while backboardd
++ * has the display asleep (lock-screen timeout, auto-lock) is one press of the side button instead,
++ * which wakes it; that finger reaches iOS no further until it is lifted. Asleep, backboardd took
++ * no notice of touches, and guamna's side button is not read yet: nothing woke it.
++ */
++static uint32_t gt_waking;
++
+ static void
+ gt_report(int id, bool down, int px, int py)
+ {
++	uint32_t bit = 1u << id;
++	if (gt_waking & bit) {
++		if (!down) {
++			gt_waking &= ~bit;
++		}
++		return;
++	}
++	if (down && sweet_display_off()) {
++		gt_waking |= bit;
++		printf("GUAMNA TOUCH: display asleep: a touch wakes it (side button)\n");
++		sweet_hid_key(0, 1);
++		sweet_hid_key(0, 0);
++		return;
++	}
+ 	/* AppleCLCD shows the 1125x2436 canvas as 720x1559 at y 20 (0092). */
+ 	int lx = px * 1125 / 720;
+ 	int ly = (py - 20) * 2436 / 1559;
