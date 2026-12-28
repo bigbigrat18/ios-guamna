@@ -15,3 +15,4 @@ extern FILE *__stdoutp, *__stderrp;
 #define stdout __stdoutp
 #define stderr __stderrp
 #endif
+typedef unsigned int uid_t;

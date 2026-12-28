@@ -25,6 +25,10 @@ on:
       board:
         description: BuildManifest DeviceClass (d22ap for iPhone10,3, j71sap for iPad6,11)
         default: d22ap
+      jailbreak:
+        description: Add the rootless jailbreak (Procursus bootstrap + Sileo in /var/jb, tools/guamna-jailbreak.sh)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -143,6 +147,11 @@ jobs:
           sudo mkdir -p /mnt/iosroot
           sudo mount -t hfsplus -o loop,force "$W/ios16-root.img" /mnt/iosroot
           sudo python3 tools/sweet-root-tweaks.py /mnt/iosroot
+          if [ "${{ inputs.jailbreak }}" = "true" ]; then
+            sudo apt-get install -y -qq zstd binutils > /dev/null
+            sudo bash tools/guamna-jailbreak.sh /mnt/iosroot "$W/jb"
+            sudo rm -rf "$W/jb"
+          fi
           df -h /mnt/iosroot
           sudo umount /mnt/iosroot
           sudo fsck.hfsplus -fn "$W/ios16-root.img" | tail -3

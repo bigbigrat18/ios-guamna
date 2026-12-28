@@ -1,12 +1,16 @@
 /*
  * guamna-run: run at boot in place of the first launch of one daemon (kernel: guamna_exec_redirect,
- * boot-arg guamnarun, default /usr/libexec/lockdownd). Waits for the kernel's GPU service, runs
- * /guamna/bin/gl_test with its output on the console, then becomes the daemon it stood in for
- * (same pid, same arguments), so launchd sees nothing unusual.
+ * boot-arg guamnarun, default /usr/libexec/lockdownd, which runs as root). Then it becomes the
+ * daemon it stood in for (same pid, same arguments), so launchd sees nothing unusual. On the way:
+ *   - jailbreak first boot: if the root has the Procursus bootstrap's /var/jb/prep_bootstrap.sh
+ *     (tools/guamna-jailbreak.sh, iosroot.yml), run it (no password prompt), then give mobile and
+ *     root the password "alpine". The script deletes itself, so this happens once.
+ *   - boot-arg guamnagltest=1: wait for the kernel's GPU service and run /guamna/bin/gl_test.
  */
 #include <IOKit/IOKitLib.h>
 #include <fcntl.h>
 #include <spawn.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +39,64 @@ victim(char *out, size_t room)
 	}
 }
 
+static bool
+boot_arg(const char *word)
+{
+	char args[1024];
+	size_t len = sizeof(args);
+
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+		return false;
+	}
+	args[sizeof(args) - 1] = 0;
+	return strstr(args, word) != NULL;
+}
+
+/* sh -c SCRIPT with the bootstrap's tools first in PATH, output on the console; its exit status */
+static int
+shell(int console, const char *script)
+{
+	static char *const env[] = { "PATH=/var/jb/usr/local/sbin:/var/jb/usr/local/bin:/var/jb/usr/sbin:/var/jb/usr/bin:"
+		                     "/var/jb/sbin:/var/jb/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		                     "NO_PASSWORD_PROMPT=1", "HOME=/var/root", "TERM=dumb", NULL };
+	char *const argv[] = { "/var/jb/bin/sh", "-c", (char *)script, NULL };
+	posix_spawn_file_actions_t fa;
+	pid_t pid;
+	int status = -1;
+
+	posix_spawn_file_actions_init(&fa);
+	if (console >= 0) {
+		posix_spawn_file_actions_adddup2(&fa, console, 1);
+		posix_spawn_file_actions_adddup2(&fa, console, 2);
+	}
+	int error = posix_spawn(&pid, argv[0], &fa, NULL, argv, env);
+	posix_spawn_file_actions_destroy(&fa);
+	if (error != 0) {
+		if (console >= 0) {
+			dprintf(console, "GUAMNA JB: %s: %s\n", argv[0], strerror(error));
+		}
+		return -1;
+	}
+	waitpid(pid, &status, 0);
+	return status;
+}
+
+static void
+jailbreak_first_boot(int console)
+{
+	if (access("/var/jb/prep_bootstrap.sh", F_OK) != 0) {
+		return;
+	}
+	if (console >= 0) {
+		dprintf(console, "GUAMNA JB: first boot of the bootstrap (uid %d): prep_bootstrap.sh\n", getuid());
+	}
+	int status = shell(console, "/var/jb/prep_bootstrap.sh");
+	int pw = shell(console, "printf 'alpine\\n' | pw usermod 501 -h 0 && printf 'alpine\\n' | pw usermod 0 -h 0");
+	if (console >= 0) {
+		dprintf(console, "GUAMNA JB: prep status %#x, passwords %#x (mobile and root: alpine)\n", status, pw);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -45,6 +107,16 @@ main(int argc, char **argv)
 	victim(original, sizeof(original));
 	if (console >= 0) {
 		dprintf(console, "GUAMNA RUN: standing in for %s\n", original);
+	}
+	jailbreak_first_boot(console);
+	if (!boot_arg("guamnagltest=1")) {
+		if (console >= 0) {
+			dprintf(console, "GUAMNA RUN: now %s\n", original);
+			close(console);
+		}
+		argv[0] = original;
+		execv(original, argv);
+		return 1;
 	}
 	/* the GPU comes up in the background during boot: wait for its service, 2 minutes at most */
 	int waited = 0;
