@@ -36,7 +36,7 @@ on:
         description: Optional script in tools/ run on the downloaded kernel (binary-patched test kernels, e.g. tools/patch-kernel-touch-zf.py)
         default: ""
       gpu_files_run:
-        description: Optional mesa.yml (job=gputest) run id; its programs + libOSMesa go into the payload and the kernel writes them under /guamna on the iOS root
+        description: Optional mesa.yml run id (libOSMesa); the GPU test programs are cross-built here (gpu/tests/build-linux.sh) and go with it into the payload; the kernel writes them under /guamna on the iOS root
         default: ""
   # Called by xnu.yml right after its GUAMNA build (same_run: kernel artifact of that run)
   workflow_call:
@@ -176,11 +176,12 @@ jobs:
           python3 tools/mkadt.py shim/out/guamna.adt --board guamna
           FILES=()
           if [ -n "${{ inputs.gpu_files_run }}" ]; then
-            gh run download "${{ inputs.gpu_files_run }}" -R "$GITHUB_REPOSITORY" -n guamna-gpu-files -D "$RUNNER_TEMP/gf"
-            (cd "$RUNNER_TEMP/gf" && sha256sum -c SHA256SUMS)
+            gh run download "${{ inputs.gpu_files_run }}" -R "$GITHUB_REPOSITORY" -n mesa-osmesa-freedreno-ios16-arm64 -D "$RUNNER_TEMP/mesa"
+            ls /usr/bin/ld64.lld* /usr/lib/llvm-*/bin/ld64.lld 2>/dev/null || sudo apt-get install -y -qq lld >/dev/null
+            gpu/tests/build-linux.sh "$RUNNER_TEMP/mesa/libOSMesa.8.dylib" "$RUNNER_TEMP/gf"
             mkdir -p "$RUNNER_TEMP/files/bin" "$RUNNER_TEMP/files/lib"
             cp "$RUNNER_TEMP/gf/gl_test" "$RUNNER_TEMP/gf/guamna-run" "$RUNNER_TEMP/files/bin/"
-            cp "$RUNNER_TEMP"/gf/*.dylib "$RUNNER_TEMP/files/lib/"
+            cp "$RUNNER_TEMP/gf/libOSMesa.8.dylib" "$RUNNER_TEMP/files/lib/"
             ls -lR "$RUNNER_TEMP/files"
             FILES=(--files "$RUNNER_TEMP/files")
           fi
