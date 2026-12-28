@@ -15,9 +15,9 @@ on:
         options: [SWEET, GUAMNA, ALL]
         default: SWEET
       runner:
-        description: macOS runner. macos-15 = Xcode 16 (needs patch 0084); macos-15-intel = same on Intel (separate, often shorter queue); macos-14 = Xcode 15, retired 2026-11-02
+        description: macOS runner. macos-15 = Xcode 16 (needs patch 0084); macos-15-intel = same on Intel (separate, often shorter queue); macos-14 = Xcode 15, retired 2026-11-02; self-hosted = your own Mac (docs/SELF_HOSTED_MAC.md)
         type: choice
-        options: [macos-14, macos-15, macos-15-intel]
+        options: [macos-14, macos-15, macos-15-intel, self-hosted]
         default: macos-15-intel
       keep_going:
         description: make -k (collect all compile errors in one run)
@@ -58,7 +58,7 @@ jobs:
       MACHINE_CONFIG: ${{ matrix.machine }}
     # macos-14 shipped Xcode 15 (iig matched xnu-8796); it retired 2026-11-02.
     # Xcode 16 iig emits IORPC.kernelContent: patch 0084 backports the field.
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","macOS","ARM64","guamna-mac"]') || inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -81,7 +81,50 @@ jobs:
           fi
           ls dxb/patches
 
+      - name: Deps (self-hosted Mac, no sudo)
+        if: inputs.runner == 'self-hosted'
+        run: |
+          # Your own Mac: Homebrew for the tools, your Xcode via DEVELOPER_DIR, and Apple's
+          # Kernel Debug Kit unpacked once into the runner's tool cache (the runner's own drive).
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          for b in /opt/homebrew/bin /usr/local/bin; do [ -x $b/brew ] && eval "$($b/brew shellenv)" && echo "$b" >> "$GITHUB_PATH"; done
+          command -v brew >/dev/null || { echo "::error::install Homebrew first (docs/SELF_HOSTED_MAC.md)"; exit 1; }
+          missing=""
+          for t in jq gum cmake ninja; do command -v $t >/dev/null || missing="$missing $t"; done
+          [ -x "$(brew --prefix)/bin/bash" ] || missing="$missing bash"
+          [ -z "$missing" ] || brew install $missing
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          TOOLS="$RUNNER_TOOL_CACHE/guamna"
+          mkdir -p "$TOOLS/bin"
+          printf '#!/bin/sh\nexit 0\n' > "$TOOLS/bin/xcodes"; chmod +x "$TOOLS/bin/xcodes"
+          echo "$TOOLS/bin" >> "$GITHUB_PATH"
+          XC="${GUAMNA_XCODE:-}"
+          [ -n "$XC" ] || XC=$(ls -d /Applications/Xcode.app /Applications/Xcode*.app 2>/dev/null | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XC/Contents/Developer"
+          xcodebuild -version
+          xcrun --find iig
+          # Kernel Debug Kit for macOS 13.5 (what build.sh uses for xnu-8796), without sudo installer
+          KDK="$TOOLS/KDK_13.5_22G74.kdk"
+          if [ ! -d "$KDK" ]; then
+            URL=$(curl -s https://raw.githubusercontent.com/dortania/KdkSupportPkg/gh-pages/manifest.json | jq -r '.[] | select(.name=="Kernel Debug Kit 13.5 build 22G74") | .url')
+            curl -fL --max-time 1800 -o "$RUNNER_TEMP/KDK.dmg" "$URL"
+            MNT="$RUNNER_TEMP/kdkmnt"; mkdir -p "$MNT"
+            hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$RUNNER_TEMP/KDK.dmg"
+            rm -rf "$RUNNER_TEMP/kdkx"
+            pkgutil --expand-full "$MNT/KernelDebugKit.pkg" "$RUNNER_TEMP/kdkx"
+            hdiutil detach "$MNT"
+            found=$(find "$RUNNER_TEMP/kdkx" -maxdepth 8 -type d -name 'KDK_13.5_22G74.kdk' | head -1)
+            [ -n "$found" ] || { echo "::error::no KDK in the pkg"; find "$RUNNER_TEMP/kdkx" -maxdepth 6 -type d | head -40; exit 1; }
+            mv "$found" "$KDK"
+            rm -rf "$RUNNER_TEMP/kdkx" "$RUNNER_TEMP/KDK.dmg"
+          fi
+          echo "KDKROOT=$KDK" >> "$GITHUB_ENV"
+          ls "$KDK/System/Library/Kernels" | head
+          df -h "$RUNNER_TOOL_CACHE" "$GITHUB_WORKSPACE" | cat
+
       - name: Deps
+        if: inputs.runner != 'self-hosted'
         run: |
           # Only what the image lacks; Intel has no Homebrew bottles any more (source builds took 20+ min)
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
@@ -140,7 +183,7 @@ jobs:
         if: always()
         run: |
           mkdir -p out/kdk-libs
-          for lib in /Library/Developer/KDKs/*/System/Library/KernelSupport/lib*.a; do
+          for lib in ${KDKROOT:-/Library/Developer/KDKs/*}/System/Library/KernelSupport/lib*.a; do
             b=$(basename "$lib" .a)
             ar t "$lib" > "out/kdk-libs/$b.members.txt" 2>&1 || true
             nm -m "$lib" > "out/kdk-libs/$b.nm.txt" 2>&1 || true
