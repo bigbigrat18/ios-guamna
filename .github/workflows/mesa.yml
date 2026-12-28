@@ -10,8 +10,11 @@ on:
       job:
         description: mesa = build libOSMesa; gputest = the phone's GPU test programs + libOSMesa of run mesa_run
         type: choice
-        options: [mesa, gputest]
+        options: [mesa, gputest, crash]
         default: mesa
+      crash:
+        description: (crash) unslid shared-cache addresses to name, space separated (iOS 16.7.16 20H392 iPhone10,3)
+        default: ""
       mesa_run:
         description: (gputest) mesa run whose libOSMesa to ship
         default: "52211176903"
@@ -140,3 +143,56 @@ jobs:
         with:
           name: guamna-gpu-files
           path: out
+
+  crash:
+    # Names addresses of a backboardd crash (CRASH lines, tools/sweet-crash.py: address - slide) in the
+    # iOS 16.7.16 shared cache. The cache is extracted here from Apple's IPSW and never kept.
+    if: inputs.job == 'crash'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      W: /mnt/work
+      IPSW_TOOL: v3.1.720
+      APFS_FUSE_SHA: 66b86bd525e8cb90f9012543be89b1f092b75cf3
+    steps:
+      - name: Tools
+        run: |
+          sudo mkdir -p "$W" && sudo chown "$USER" "$W"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fuse3 libfuse3-dev libbz2-dev zlib1g-dev libattr1-dev cmake g++ unzip
+          git clone -q https://github.com/sgan81/apfs-fuse "$W/apfs-fuse"
+          git -C "$W/apfs-fuse" checkout -q "$APFS_FUSE_SHA"
+          git -C "$W/apfs-fuse" submodule update -q --init
+          cmake -S "$W/apfs-fuse" -B "$W/apfs-fuse/build" -DCMAKE_BUILD_TYPE=Release > /dev/null
+          make -C "$W/apfs-fuse/build" -j"$(nproc)" > /dev/null
+          sudo install "$W/apfs-fuse/build/apfs-fuse" /usr/local/bin/
+          mkdir -p "$W/ipsw-tool"
+          curl -fsSL "https://github.com/blacktop/ipsw/releases/download/$IPSW_TOOL/ipsw_${IPSW_TOOL#v}_linux_x86_64.tar.gz" | tar xz -C "$W/ipsw-tool"
+          sudo install "$(find "$W/ipsw-tool" -type f -name ipsw | head -1)" /usr/local/bin/ipsw
+      - name: Shared cache of 20H392
+        run: |
+          curl -fsS "https://api.ipsw.me/v4/ipsw/iPhone10,3/20H392" > "$W/ipsw.json"
+          url=$(python3 -c "import json;print(json.load(open('$W/ipsw.json'))['url'])")
+          sha=$(python3 -c "import json;print(json.load(open('$W/ipsw.json'))['sha256sum'])")
+          curl -fL --retry 3 --retry-delay 10 -o "$W/fw.ipsw" "$url"
+          echo "$sha  $W/fw.ipsw" | sha256sum -c -
+          unzip -p "$W/fw.ipsw" BuildManifest.plist > "$W/bm.plist"
+          SYSOS=$(python3 -c "
+          import plistlib
+          bm = plistlib.load(open('$W/bm.plist', 'rb'))
+          i = [i for i in bm['BuildIdentities'] if i['Info'].get('DeviceClass', '').lower() == 'd22ap'][0]
+          print(i['Manifest']['Cryptex1,SystemOS']['Info']['Path'])")
+          unzip -q -o "$W/fw.ipsw" "$SYSOS" -d "$W/x" && rm "$W/fw.ipsw"
+          mkdir -p "$W/m"
+          ln -s "$W/x/$SYSOS" "$W/sysos.dmg"
+          sudo apfs-fuse -o allow_other "$W/sysos.dmg" "$W/m"
+          dsc=$(sudo find "$W/m/root/System/Library/Caches/com.apple.dyld" -name 'dyld_shared_cache_arm64*' ! -name '*.*' | head -1)
+          mkdir -p "$W/c" && sudo cp "$dsc"* "$W/c/" && sudo chown -R "$USER" "$W/c"
+          sudo umount "$W/m"; ls -l "$W/c" | head
+      - name: Names
+        run: |
+          C=$(ls "$W"/c/dyld_shared_cache_arm64 | head -1)
+          for a in ${{ inputs.crash }}; do
+            echo "== $a"
+            ipsw dyld a2s "$C" "$a" 2>&1 | tail -3
+          done
