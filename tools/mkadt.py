@@ -427,16 +427,16 @@ def build_guamna(seed=None):
             ('canvas-width', u32(1125)),
             ('canvas-height', u32(2436)),
         ]),
-        # MobileGestalt's WifiAddress/BluetoothAddress look for nubs named
-        # wlan/bluetooth and their local-mac-address; with none it waits for an
+        # MobileGestalt's WifiAddress looks for a nub named wlan and its
+        # local-mac-address; with none it waits for an
         # IONetworkController that never comes, and LaunchServices' database
         # seeding (fresh root: _GenerateBuiltInAppInstallSessionID) waits
         # forever behind it -> SpringBoard stuck on the Apple logo. Synthetic,
-        # locally administered addresses (bit 1 of the first byte set).
+        # locally administered address (bit 1 of the first byte set). No
+        # bluetooth node: with one, bluetoothd went on to the hardware and
+        # crashed in a loop (NULL+0x260); MobileGestalt does not wait for it.
         node('wlan', [ph(), ('compatible', cstr('sweet,wlan-stub')),
-                      ('local-mac-address', bytes([0x02, 0x47, 0x55, 0x41, 0x4d, 0x01]))]),
-        node('bluetooth', [ph(), ('compatible', cstr('sweet,bluetooth-stub')),
-                           ('local-mac-address', bytes([0x02, 0x47, 0x55, 0x41, 0x4d, 0x02]))])])
+                      ('local-mac-address', bytes([0x02, 0x47, 0x55, 0x41, 0x4d, 0x01]))])])
 
     fbcon = node('sweet-fbcon', [
         ph(),
