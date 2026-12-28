@@ -27,11 +27,12 @@ quick taps, multi-touch, tap to wake). You can unlock it, open apps and go throu
 | GUI | Lock screen, home screen, Settings, Control Center |
 | Identity | iPhone X (`iPhone10,3` / `D22AP`), gesture UI, "iOS" (not iPadOS) |
 | GPU | **Adreno 610 renders the UI** (`guamnagl=1`): our own GPU bring-up (clocks, power, SMMU page tables, microcode, ring) + HakiOS's `HakiosGPU` service, Mesa 25 freedreno/OSMesa built for iOS, and an EAGLContext replacement injected into backboardd. Needs `glenv=FD_MESA_DEBUG=sysmem` (the tiled GMEM path faults on A610). No GPU hang recovery yet |
+| Jailbreak | **Sileo + Procursus (rootless) baked into the root image**: bootstrap at `/var/jb`, Sileo 2.5.1 on the home screen, `sudo`, SSH packages. The kernel accepts ad-hoc signatures; the bootstrap's first-boot setup runs once from the kernel's `guamnarun` hook. Sileo can't download anything until Wi-Fi works |
 | Logs over USB | `sweetusb=3`: the phone is a USB serial port (CDC-ACM) streaming the kernel log; `tools/guamna-log.ps1` saves it on Windows |
 
 **Not working yet:** Wi-Fi, Bluetooth, cellular, audio, camera, sensors, hardware buttons (tap the screen to wake it),
 battery readout, GPU hang recovery, GMEM rendering on the GPU. Some home-screen icons may still be blank and the dock
-is see-through. Settings pages that ask the missing services (General > About) take a few minutes to load while their
+is see-through. The `alpine` password for `mobile`/`root` isn't set yet. Settings pages that ask the missing services (General > About) take a few minutes to load while their
 requests time out. The UI still stutters a little.
 
 ## How it boots
@@ -69,9 +70,10 @@ gh workflow run mesa.yml -R YOU/ios-guamna -f job=mesa
 
 # boot image from the latest kernel + that Mesa run (GPU UI, USB log)
 gh workflow run shim.yml -R YOU/ios-guamna -f payload=kernel -f gpu_files_run=MESA_RUN_ID \
-  -f cmdline="debug=0xc serial=3 keepsyms=1 -noprogress rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 sweetsample=- sweetfb_hz=60 cpus=8 guamnagpu=12 guamnagpupanic=0 guamnagl=1 guamnarun=0 glenv=FD_MESA_DEBUG=sysmem sweetusb=3 sweetfb_noconsole=1"
+  -f cmdline="debug=0xc serial=3 keepsyms=1 -noprogress rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 sweetsample=- sweetfb_hz=60 cpus=8 guamnagpu=12 guamnagpupanic=0 guamnagl=1 glenv=FD_MESA_DEBUG=sysmem sweetusb=3 sweetfb_noconsole=1"
 
-# iOS root: downloads the iPhone X 16.7.16 IPSW from Apple inside CI (never committed)
+# iOS root: downloads the iPhone X 16.7.16 IPSW from Apple inside CI (never committed);
+# adds the Procursus bootstrap + Sileo (fetched in CI, SHA-256 pinned); -f jailbreak=false for a stock root
 gh workflow run iosroot.yml -R YOU/ios-guamna
 ```
 
@@ -90,7 +92,8 @@ fastboot reboot bootloader
 fastboot boot shim-boot-guamna-kernel.img           # temporary; nothing is flashed
 ```
 
-The first boot sits on the Apple logo for a few minutes, then the lock screen appears. Swipe up to unlock. When the
+The first boot sits on the Apple logo for a few minutes (the jailbreak's one-time setup, then iOS builds its app
+database), may show the logo a second time, then the lock screen appears. Swipe up to unlock. When the
 screen goes dark, tap it to wake it. Hold Power + Volume down to get back to the bootloader. To make it boot by itself, `fastboot flash boot_b` the same
 image (keep your backup of `boot_b`).
 
@@ -149,6 +152,10 @@ Not in git: partition backups, live device trees, Apple firmware and root images
 | 0105–0106 | IOSurface: refuse unimplemented wrap selectors (backboardd crash); copy `IOSurfaceAddress` pixels (blank icons) |
 | 0107, 0109 | Touch: no false lifts between reports; interrupt pulses latched in the TLMM (quick taps) |
 | 0108 | Tap to wake: a touch while the display sleeps is a side-button press |
+| 0110 | Boot files written under a lock (the jailbreak hook raced backboardd's write on a fresh root) |
+
+The device tree (`tools/mkadt.py`) also has stub `wlan`/`bluetooth` nodes with made-up MAC addresses: without them
+MobileGestalt waits forever for a Wi-Fi interface and a fresh root never gets past the Apple logo.
 
 ## Key hardware facts
 
@@ -171,4 +178,5 @@ More in [`NOTES.md`](NOTES.md) and [`docs/PORTING_GUAMNA.md`](docs/PORTING_GUAMN
 [Mesa](https://mesa3d.org) (freedreno). LineageOS's guamna device and kernel trees, and [TheMuppets](https://github.com/TheMuppets) vendor blobs (touch firmware,
 fetched in CI). [richardbwest/linux-lenovo-tb350fu](https://github.com/richardbwest/linux-lenovo-tb350fu)'s Himax
 zero-flash driver for the touch fix. [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) for the Adreno groundwork,
-`HakiosGPU`, the Mesa Darwin port and the EAGLContext replacement (MIT) the GPU path is built on. iOS itself is Apple's and is not distributed here.
+`HakiosGPU`, the Mesa Darwin port and the EAGLContext replacement (MIT) the GPU path is built on.
+[Procursus](https://github.com/ProcursusTeam/Procursus) (bootstrap) and [Sileo](https://github.com/Sileo/Sileo), fetched in CI. iOS itself is Apple's and is not distributed here.
