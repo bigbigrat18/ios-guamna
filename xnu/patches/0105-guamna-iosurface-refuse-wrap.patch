@@ -1,0 +1,21 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -778,6 +778,18 @@
+ 		sweet_surf_log_once("sel", selector);
+ 		return kIOReturnSuccess;
+ 	}
++	case 6:         /* wrap client image */
++	case 7:         /* wrap client memory */
++		/*
++		 * Not implemented: refuse. Answering success with a zeroed lock
++		 * result left IOSurface.framework a client with no shared-state
++		 * page; CoreAnimation's GL path (CA::WindowServer::IOSurface::
++		 * wrap_buffer -> iosurface_get_edr_factor ->
++		 * IOSurfaceClientGetBulkAttachments) read it at 0x30 and backboardd
++		 * died (sig 11, far 0x30).
++		 */
++		sweet_surf_log_once("sel", selector);
++		return kIOReturnUnsupported;
+ 	default:
+ 		/* Values, notifications, ownership, timestamps...: accept and ignore. */
+ 		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
