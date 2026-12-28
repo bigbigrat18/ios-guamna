@@ -1,0 +1,183 @@
+diff -ruN a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
+--- a/bsd/dev/guamna_gpu.c	2026-12-28 15:49:12.508740962 +0000
++++ b/bsd/dev/guamna_gpu.c	2026-12-28 15:49:12.510083961 +0000
+@@ -1917,6 +1917,162 @@
+ 	return ok;
+ }
+ 
++/* ==== files for the iOS root, from the boot image (ADT /guamna-files), and one program run at boot ==== */
++/*
++ * Each property "file-N" of /guamna-files is { u32 mode, path (NUL, padded to 4), data }. The first
++ * exec of the program named by boot-arg guamnarun (default /usr/libexec/lockdownd, which crashes on
++ * this port anyway) writes them to the root -- only under /guamna -- and runs /guamna/bin/guamna-run
++ * instead; that runs the test and then execs the original. Boot-arg guamnarun=0: nothing.
++ */
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/namei.h>
++#include <sys/fcntl.h>
++#include <sys/kauth.h>
++#include <sys/proc.h>
++
++extern int vn_create(vnode_t dvp, vnode_t *vpp, struct nameidata *ndp, struct vnode_attr *vap, uint32_t flags, int fmode,
++    uint32_t *statusp, vfs_context_t ctx);
++
++static int
++gf_mkdir(const char *path, vfs_context_t ctx)
++{
++	struct nameidata nd;
++	struct vnode_attr va;
++	vnode_t vp, dvp;
++	int error;
++
++	NDINIT(&nd, CREATE, OP_MKDIR, LOCKPARENT, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
++	nd.ni_cnd.cn_flags |= WILLBEDIR;
++	error = namei(&nd);
++	if (error) {
++		return error;
++	}
++	dvp = nd.ni_dvp;
++	vp = nd.ni_vp;
++	if (vp == NULL) {
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_type, VDIR);
++		VATTR_SET(&va, va_mode, 0755);
++		error = vn_create(dvp, &vp, &nd, &va, 0, 0, NULL, ctx);
++	}
++	if (vp) {
++		vnode_put(vp);
++	}
++	nameidone(&nd);
++	vnode_put(dvp);
++	return error;
++}
++
++static int
++gf_write(const char *path, const void *data, uint32_t len, uint32_t mode, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE, (int)mode, 0, &vp, ctx);
++
++	if (error) {
++		return error;
++	}
++	for (uint32_t off = 0; off < len && !error;) {
++		int n = (int)MIN(len - off, 1u << 20);
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)((const uint8_t *)data + off), n, off, UIO_SYSSPACE, IO_NOAUTH,
++		    vfs_context_ucred(ctx), NULL, vfs_context_proc(ctx));
++		off += (uint32_t)n;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, mode & 07777);
++	(void)vnode_setattr(vp, &va, ctx);
++	vnode_close(vp, FWRITE, ctx);
++	return error;
++}
++
++static void
++gf_drop(void)
++{
++	DTEntry node;
++	vfs_context_t ctx = vfs_context_kernel();
++	int done = 0, failed = 0;
++
++	if (SecureDTLookupEntry(NULL, "/guamna-files", &node) != kSuccess) {
++		printf("GUAMNA FILES: none in this boot image\n");
++		return;
++	}
++	void const *prop;
++	unsigned int plen;
++	if (SecureDTGetProperty(node, "blob", &prop, &plen) != kSuccess || plen != 16) {
++		printf("GUAMNA FILES: no blob\n");
++		return;
++	}
++	uint64_t pa = ((const uint64_t *)prop)[0], size = ((const uint64_t *)prop)[1];
++	const uint8_t *blob = (const uint8_t *)ml_static_ptovirt((vm_offset_t)pa);
++	printf("GUAMNA FILES: blob pa %#llx, %llu bytes\n", pa, size);
++	(void)gf_mkdir("/guamna", ctx);
++	(void)gf_mkdir("/guamna/bin", ctx);
++	(void)gf_mkdir("/guamna/lib", ctx);
++	for (uint64_t off = 0; off + 24 <= size;) {
++		const uint8_t *r = blob + off;
++		uint32_t mode = *(const uint32_t *)(r + 4), pl = *(const uint32_t *)(r + 8);
++		uint64_t dl = *(const uint64_t *)(r + 16);
++		if (memcmp(r, "GFIL", 4) != 0 || pl == 0 || pl > 256 || dl > size || off + 24 + pl + dl > size) {
++			if (memcmp(r, "GEND", 4) != 0) {
++				printf("GUAMNA FILES: bad record at %llu\n", off);
++				failed++;
++			}
++			break;
++		}
++		const char *path = (const char *)r + 24;
++		if (path[pl - 1] != 0 || strncmp(path, "/guamna/", 8) != 0 || strnstr(path, "..", pl) != NULL) {
++			failed++;
++		} else {
++			int error = gf_write(path, r + 24 + pl, (uint32_t)dl, mode, ctx);
++			printf("GUAMNA FILES: %s (%llu bytes, mode %o): %s %d\n", path, dl, mode, error ? "ERROR" : "ok", error);
++			if (error) {
++				failed++;
++			} else {
++				done++;
++			}
++		}
++		off = (off + 24 + pl + dl + 15) & ~15ull;
++	}
++	printf("GUAMNA FILES: %d written, %d failed\n", done, failed);
++}
++
++void guamna_exec_redirect(char *path, size_t room);
++void
++guamna_exec_redirect(char *path, size_t room)
++{
++	static char victim[128] = "/usr/libexec/lockdownd";
++	static int state;               /* 0 not yet looked, 1 armed, 2 done or off */
++	static const char run[] = "/guamna/bin/guamna-run";
++
++	if (state == 2) {
++		return;
++	}
++	if (state == 0) {
++		char arg[128];
++		state = 2;
++		if (PE_parse_boot_argn("guamnarun", arg, sizeof(arg))) {
++			if (arg[0] != '/') {
++				return;         /* guamnarun=0: off */
++			}
++			strlcpy(victim, arg, sizeof(victim));
++		}
++		DTEntry node;
++		if (SecureDTLookupEntry(NULL, "/guamna-files", &node) != kSuccess) {
++			return;
++		}
++		state = 1;
++	}
++	if (strcmp(path, victim) != 0 || room < sizeof(run)) {
++		return;
++	}
++	state = 2;
++	gf_drop();
++	printf("GUAMNA FILES: %s runs %s first\n", victim, run);
++	strlcpy(path, run, room);
++}
++
+ static void
+ gg_thread(void *arg, wait_result_t wr_unused __unused)
+ {
+diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c	2026-12-28 15:49:12.511332238 +0000
++++ b/bsd/kern/kern_exec.c	2026-12-28 15:49:12.512697432 +0000
+@@ -2157,6 +2157,13 @@
+ 	if (error) {
+ 		goto bad_notrans;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++	{
++		/* one program run at boot in place of another (bsd/dev/guamna_gpu.c); only ever shortens the path */
++		extern void guamna_exec_redirect(char *path, size_t room);
++		guamna_exec_redirect(__DECONST(char *, excpath), strlen(excpath) + 1);
++	}
++#endif
+ 
+ 	/* Use excpath, which contains the copyin-ed exec path */
+ 	DTRACE_PROC1(exec, uintptr_t, excpath);

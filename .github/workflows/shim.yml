@@ -35,6 +35,9 @@ on:
       kernel_patch:
         description: Optional script in tools/ run on the downloaded kernel (binary-patched test kernels, e.g. tools/patch-kernel-touch-zf.py)
         default: ""
+      gpu_files_run:
+        description: Optional gputest.yml run id; its programs + libOSMesa go into the payload and the kernel writes them under /guamna on the iOS root
+        default: ""
   # Called by xnu.yml right after its GUAMNA build (same_run: kernel artifact of that run)
   workflow_call:
     inputs:
@@ -171,8 +174,18 @@ jobs:
             python3 "${{ inputs.kernel_patch }}" xnu/out/kernel.development.guamna
           fi
           python3 tools/mkadt.py shim/out/guamna.adt --board guamna
+          FILES=()
+          if [ -n "${{ inputs.gpu_files_run }}" ]; then
+            gh run download "${{ inputs.gpu_files_run }}" -R "$GITHUB_REPOSITORY" -n guamna-gpu-files -D "$RUNNER_TEMP/gf"
+            (cd "$RUNNER_TEMP/gf" && sha256sum -c SHA256SUMS)
+            mkdir -p "$RUNNER_TEMP/files/bin" "$RUNNER_TEMP/files/lib"
+            cp "$RUNNER_TEMP/gf/gl_test" "$RUNNER_TEMP/gf/guamna-run" "$RUNNER_TEMP/files/bin/"
+            cp "$RUNNER_TEMP"/gf/*.dylib "$RUNNER_TEMP/files/lib/"
+            ls -lR "$RUNNER_TEMP/files"
+            FILES=(--files "$RUNNER_TEMP/files")
+          fi
           python3 tools/mkpayload.py xnu/out/kernel.development.guamna shim/out/guamna.adt shim/out/payload.bin \
-            --cmdline "${{ inputs.cmdline }}"
+            --cmdline "${{ inputs.cmdline }}" "${FILES[@]}"
           echo "PAYLOAD=../shim/out/payload.bin" >> "$GITHUB_ENV"
 
       - name: Build shim boot image

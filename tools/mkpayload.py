@@ -132,6 +132,34 @@ def add_ramdisk_to_adt(adt_blob, phys, size):
     return adt.serialize(root)
 
 
+def pack_files(root_dir):
+    """Every file under ROOT_DIR as one blob for the kernel to write to /guamna/<same path> at boot
+    (bsd/dev/guamna_gpu.c gf_drop): records {u32 magic 'GFIL', u32 mode, u32 path_len, u32 0,
+    u64 data_len, path (NUL, padded to 8), data (padded to 16)}, then a record with magic 'GEND'."""
+    out = bytearray()
+    for dirpath, _, names in sorted(os.walk(root_dir)):
+        for n in sorted(names):
+            full = os.path.join(dirpath, n)
+            rel = os.path.relpath(full, root_dir).replace(os.sep, '/')
+            path = ('/guamna/' + rel).encode() + b'\0'
+            path += b'\0' * (-len(path) & 7)
+            data = open(full, 'rb').read()
+            out += struct.pack('<4sIIIQ', b'GFIL', 0o755, len(path), 0, len(data)) + path + data
+            out += b'\0' * (-len(out) & 0xf)
+    out += struct.pack('<4sIIIQ', b'GEND', 0, 0, 0, 0)
+    return bytes(out)
+
+
+def add_files_to_adt(adt_blob, phys, size):
+    """Return the ADT with /guamna-files blob = <phys, size> (two u64)."""
+    root, _ = adt.parse(adt_blob)
+    assert not any(c.name == 'guamna-files' for c in root.children), 'ADT already has /guamna-files'
+    node = adt.Node()
+    node.props = [('name', 0, b'guamna-files\0'), ('blob', 0, struct.pack('<2Q', phys, size))]
+    root.children.append(node)
+    return adt.serialize(root)
+
+
 def adt_dram(adt_blob):
     """Kernel-managed RAM <base, size> from the ADT's /chosen dram-base/dram-size."""
     root, _ = adt.parse(adt_blob)
@@ -140,7 +168,7 @@ def adt_dram(adt_blob):
             struct.unpack('<Q', chosen.prop('dram-size'))[0])
 
 
-def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
+def build(kernel_path, adt_path, cmdline, ramdisk_path=None, files_dir=None):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -167,6 +195,16 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
         pieces.append((rd_va, rd_size, image))
         adt_blob = add_ramdisk_to_adt(adt_blob, rd_pa, rd_size)
         ramdisk = (hex(rd_pa), hex(rd_size))
+    files = None
+    if files_dir:
+        image = pack_files(files_dir)
+        f_size = (len(image) + PAGE - 1) & ~(PAGE - 1)
+        f_va = kernel_end
+        kernel_end = f_va + f_size
+        f_pa = f_va - virt_base + PHYS_BASE
+        pieces.append((f_va, f_size, image))
+        adt_blob = add_files_to_adt(adt_blob, f_pa, len(image))
+        files = (hex(f_pa), hex(len(image)))
 
     hdr_size = SEG_TABLE + 32 * len(pieces)
     out = bytearray(hdr_size)
@@ -188,7 +226,7 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
     for i, t in enumerate(seg_table):
         struct.pack_into('<4Q', out, SEG_TABLE + 32 * i, *t)
     info = dict(cputype=hex(m['cputype']), cpusub=m['cpusub'], fixups=nfix, virt_base=hex(virt_base),
-                entry=hex(m['entry']), kernel_end=hex(kernel_end), ramdisk=ramdisk, size=len(out),
+                entry=hex(m['entry']), kernel_end=hex(kernel_end), ramdisk=ramdisk, files=files, size=len(out),
                 segs=[(s['name'], hex(s['vmaddr']), hex(s['vmsize'])) for s in segs])
     return bytes(out), info
 
@@ -198,8 +236,9 @@ if __name__ == '__main__':
     ap.add_argument('kernel'); ap.add_argument('adt'); ap.add_argument('out')
     ap.add_argument('--cmdline', default='debug=0xc serial=3 cpus=1 keepsyms=1')
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
+    ap.add_argument('--files', help='directory whose files the kernel writes under /guamna on the iOS root')
     a = ap.parse_args()
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.files)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':
