@@ -133,7 +133,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  	delay(300000);          /* let the line reach the screen before the access */
  }
  
-@@ -270,6 +371,625 @@
+@@ -270,6 +371,659 @@
  }
  
  static void
@@ -292,6 +292,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
 +/* ---- the zap shader, read off the phone's own modem partition (FAT) ---- */
 +extern int guamna_emmc_part_read(const char *name, uint64_t off, void *out, uint32_t len);
 +static char fat_part[32] = "modem_b";
++static uint64_t fat_base;
 +static struct {
 +	uint32_t clus_bytes, root_entries, root_clus;
 +	uint64_t fat_off, root_off, data_off;
@@ -302,17 +303,33 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
 +static uint8_t zap_file[ZAPBUF_BYTES];
 +static uint8_t zap_seg[ZAPBUF_BYTES];
 +
++static char fat_why[96];
++
 +static bool
 +fat_mount(void)
 +{
-+	if (guamna_emmc_part_read(fat_part, 0, fat_buf, 512) != 0) {
++	int err = guamna_emmc_part_read(fat_part, 0, fat_buf, 512);
++	if (err != 0) {
++		snprintf(fat_why, sizeof(fat_why), "%s read err %d", fat_part, err);
 +		return false;
 +	}
 +	const uint8_t *b = fat_buf;
++	/* an MBR in front of the FAT: follow its first partition */
++	if (b[510] == 0x55 && b[511] == 0xaa && b[0] != 0xeb && b[0] != 0xe9 && b[0x1c2] != 0) {
++		uint32_t lba = b[0x1c6] | b[0x1c7] << 8 | b[0x1c8] << 16 | (uint32_t)b[0x1c9] << 24;
++		fat_base = (uint64_t)lba * 512;
++		err = guamna_emmc_part_read(fat_part, fat_base, fat_buf, 512);
++		if (err != 0) {
++			snprintf(fat_why, sizeof(fat_why), "%s mbr lba %u read err %d", fat_part, lba, err);
++			return false;
++		}
++	}
 +	uint32_t bps = b[11] | b[12] << 8, spc = b[13], rsv = b[14] | b[15] << 8, nfats = b[16];
 +	uint32_t rootent = b[17] | b[18] << 8, fatsz = b[22] | b[23] << 8;
 +	if (b[510] != 0x55 || b[511] != 0xaa || bps < 512 || spc == 0 || nfats == 0) {
-+		printf("GUAMNA GPU:   %s: not FAT (%02x%02x bps %u spc %u)\n", fat_part, b[510], b[511], bps, spc);
++		snprintf(fat_why, sizeof(fat_why), "%s not FAT: %02x %02x %02x %.8s sig %02x%02x bps %u spc %u", fat_part, b[0], b[1],
++		    b[2], (const char *)b + 3, b[510], b[511], bps, spc);
++		printf("GUAMNA GPU:   %s\n", fat_why);
 +		return false;
 +	}
 +	fat.fat32 = rootent == 0 && fatsz == 0;
@@ -322,7 +339,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
 +	}
 +	fat.clus_bytes = bps * spc;
 +	fat.root_entries = rootent;
-+	fat.fat_off = (uint64_t)rsv * bps;
++	fat.fat_off = fat_base + (uint64_t)rsv * bps;
 +	fat.root_off = fat.fat_off + (uint64_t)nfats * fatsz * bps;
 +	fat.data_off = fat.root_off + ((uint64_t)rootent * 32 + bps - 1) / bps * bps;
 +	printf("GUAMNA GPU:   %s: FAT%s, cluster %u bytes\n", fat_part, fat.fat32 ? "32" : "16", fat.clus_bytes);
@@ -480,10 +497,27 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
 +		snprintf(gg_sum, sizeof(gg_sum), "zap mem %#llx+%#llx unusable", zap_pa, zap_size);
 +		return false;
 +	}
-+	(void)PE_parse_boot_argn("guamnamodem", fat_part, sizeof(fat_part));
-+	mark("8z: FAT on %s", fat_part);
-+	if (!fat_mount()) {
-+		snprintf(gg_sum, sizeof(gg_sum), "%s not FAT/readable", fat_part);
++	static const char *const parts[] = { "modem_b", "modem_a", "modem" };
++	char why_all[160] = "";
++	bool mounted = false;
++	if (PE_parse_boot_argn("guamnamodem", fat_part, sizeof(fat_part))) {
++		mark("8z: FAT on %s", fat_part);
++		mounted = fat_mount();
++		strlcpy(why_all, fat_why, sizeof(why_all));
++	} else {
++		for (unsigned i = 0; i < 3 && !mounted; i++) {
++			strlcpy(fat_part, parts[i], sizeof(fat_part));
++			fat_base = 0;
++			mark("8z: FAT on %s", fat_part);
++			mounted = fat_mount();
++			if (!mounted) {
++				size_t l = strlen(why_all);
++				snprintf(why_all + l, sizeof(why_all) - l, "%s%s", l ? "; " : "", fat_why);
++			}
++		}
++	}
++	if (!mounted) {
++		snprintf(gg_sum, sizeof(gg_sum), "%s", why_all);
 +		return false;
 +	}
 +	if (!fat_find(0, "IMAGE      ", &image_clus, &sz, NULL, 0)) {
@@ -759,7 +793,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  gg_thread(void *arg, wait_result_t wr_unused __unused)
  {
  	int steps = (int)(uintptr_t)arg, stop = 0, at = 0;
-@@ -280,7 +1000,7 @@
+@@ -280,7 +1034,7 @@
  	gcc = ml_io_map(GG_GCC_PA, 0x80000);
  	gpucc = ml_io_map(GG_GPUCC_PA, 0x9000);
  	gpu = ml_io_map(GG_GPU_PA, 0x40000);
@@ -768,7 +802,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  	if (steps >= 1) {
  		at = 1;
  		step1_read();
-@@ -300,12 +1020,50 @@
+@@ -300,12 +1054,50 @@
  	if (ok && steps >= 5) {
  		at = 5;
  		ok = step5_core();
@@ -822,7 +856,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  	}
  	thread_terminate(current_thread());
  }
-@@ -329,5 +1087,10 @@
+@@ -329,5 +1121,10 @@
  	if (kernel_thread_start(gg_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	}
