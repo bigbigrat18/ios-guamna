@@ -36,7 +36,7 @@ on:
         description: Optional script in tools/ run on the downloaded kernel (binary-patched test kernels, e.g. tools/patch-kernel-touch-zf.py)
         default: ""
       gpu_files_run:
-        description: Optional gputest.yml run id; its programs + libOSMesa go into the payload and the kernel writes them under /guamna on the iOS root
+        description: Optional mesa.yml (job=gputest) run id; its programs + libOSMesa go into the payload and the kernel writes them under /guamna on the iOS root
         default: ""
   # Called by xnu.yml right after its GUAMNA build (same_run: kernel artifact of that run)
   workflow_call:
