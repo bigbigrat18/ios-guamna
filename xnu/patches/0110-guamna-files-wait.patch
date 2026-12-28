@@ -1,0 +1,43 @@
+--- a/bsd/dev/guamna_gpu.c
++++ b/bsd/dev/guamna_gpu.c
+@@ -31,6 +31,7 @@
+ #include <sys/systm.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
++#include <kern/locks.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/libkern.h>
+@@ -1979,7 +1980,7 @@
+ static int gf_dropped;
+ 
+ static void
+-gf_drop(void)
++gf_drop_now(void)
+ {
+ 	DTEntry node;
+ 	vfs_context_t ctx = vfs_context_kernel();
+@@ -2035,6 +2036,23 @@
+ }
+ 
+ /*
++ * The first exec of backboardd (guamnagl) and of the guamnarun program both write the files, and on
++ * a fresh root they ran side by side: the second found gf_dropped set and went on while the first
++ * was still writing, and lockdownd's turn exec'd /guamna/bin/guamna-run before it existed (the
++ * jailbreak's first-boot step never ran). A second caller now waits until the files are written.
++ */
++static LCK_GRP_DECLARE(gf_lck_grp, "guamna-files");
++static LCK_MTX_DECLARE(gf_lck, &gf_lck_grp);
++
++static void
++gf_drop(void)
++{
++	lck_mtx_lock(&gf_lck);
++	gf_drop_now();
++	lck_mtx_unlock(&gf_lck);
++}
++
++/*
+  * Boot-arg guamnagl=1: CoreAnimation's window server draws with the GPU. backboardd is started with
+  * DYLD_INSERT_LIBRARIES=/guamna/lib/libguamna-gl.dylib (HakiOS's EAGLContext stand-in over Mesa,
+  * gpu/eagl), and AMFI's answer to dyld's policy question allows inserted libraries
