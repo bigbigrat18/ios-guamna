@@ -7,8 +7,9 @@ Motorola Moto G Play 2021 (`guamna`, Qualcomm SM4250 / Snapdragon 460). Apple's 
 iOS 16 generation) boots directly on the phone, and on top of it runs the **unmodified iOS 16.7.16 (20H392) userland of
 the iPhone X**: launchd, the system daemons, backboardd, SpringBoard and the stock apps.
 
-As of **2026-12-27** the phone boots to the **iOS lock screen and home screen on all 8 cores, with working touch**.
-You can unlock it, open apps and go through Settings (General > About included).
+As of **2026-12-28** the phone boots to the **iOS lock screen and home screen on all 8 cores, with the UI drawn by
+the Adreno 610 GPU** (CoreAnimation over OpenGL ES 3.2 from Mesa freedreno) and **responsive touch** (fast swipes,
+quick taps, multi-touch, tap to wake). You can unlock it, open apps and go through Settings.
 
 > Experimental bring-up, not a usable phone OS. Most hardware has no driver yet, Apple's security model is mostly
 > switched off, and the iOS root lives in the `userdata` partition, which **erases Android's user data**.
@@ -22,14 +23,16 @@ You can unlock it, open apps and go through Settings (General > About included).
 | Memory | 1.25 GiB contiguous at `0xb0000000` (above Qualcomm's carve-outs) |
 | Storage | Own eMMC (SDHC1) driver that brings the controller up from reset; iOS root = journaled HFS+ in `userdata`, read/write |
 | Display | 720×1600 panel; iOS sees an iPhone X screen (1125×2436) that the kernel scales to fit, up to 60 Hz (`sweetfb_hz`) |
-| Touch | **Works.** Himax HX83102D TDDI over GENI SPI, zero-flash: the kernel uploads Motorola's touch firmware at boot |
+| Touch | **Works well.** Himax HX83102D TDDI over GENI SPI, zero-flash: the kernel uploads Motorola's touch firmware at boot. Interrupt pulses latched in the TLMM, reports read every 4 ms while touched, tap to wake |
 | GUI | Lock screen, home screen, Settings, Control Center |
 | Identity | iPhone X (`iPhone10,3` / `D22AP`), gesture UI, "iOS" (not iPadOS) |
-| GPU | **None yet.** CoreAnimation renders on the CPU. Adreno 610 bring-up has started (`gpu-time` branch) |
+| GPU | **Adreno 610 renders the UI** (`guamnagl=1`): our own GPU bring-up (clocks, power, SMMU page tables, microcode, ring) + HakiOS's `HakiosGPU` service, Mesa 25 freedreno/OSMesa built for iOS, and an EAGLContext replacement injected into backboardd. Needs `glenv=FD_MESA_DEBUG=sysmem` (the tiled GMEM path faults on A610). No GPU hang recovery yet |
+| Logs over USB | `sweetusb=3`: the phone is a USB serial port (CDC-ACM) streaming the kernel log; `tools/guamna-log.ps1` saves it on Windows |
 
-**Not working yet:** GPU, Wi-Fi, Bluetooth, cellular, audio, camera, sensors, buttons, battery readout. Settings pages that
-ask those services (General > About) take a few minutes to load while their requests time out. Right after boot,
-use slow swipes; it speeds up after a minute.
+**Not working yet:** Wi-Fi, Bluetooth, cellular, audio, camera, sensors, hardware buttons (tap the screen to wake it),
+battery readout, GPU hang recovery, GMEM rendering on the GPU. Some home-screen icons may still be blank and the dock
+is see-through. Settings pages that ask the missing services (General > About) take a few minutes to load while their
+requests time out. The UI still stutters a little.
 
 ## How it boots
 
@@ -59,15 +62,22 @@ backups out of git (they contain per-device calibration data and serials).
 
 ```sh
 # kernel (macOS runner) + boot image (Linux runner) in one run
-gh workflow run xnu.yml -R YOU/ios-guamna -f machine_config=GUAMNA -f boot_image=true \
-  -f boot_cmdline="debug=0xc serial=3 keepsyms=1 -noprogress rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 sweetsample=- sweetfb_noconsole=1 sweetfb_hz=60 cpus=8"
+gh workflow run xnu.yml -R YOU/ios-guamna -f machine_config=GUAMNA -f boot_image=false
+
+# Mesa (freedreno + OSMesa) and libguamna-gl.dylib for the GPU path
+gh workflow run mesa.yml -R YOU/ios-guamna -f job=mesa
+
+# boot image from the latest kernel + that Mesa run (GPU UI, USB log)
+gh workflow run shim.yml -R YOU/ios-guamna -f payload=kernel -f gpu_files_run=MESA_RUN_ID \
+  -f cmdline="debug=0xc serial=3 keepsyms=1 -noprogress rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 sweetsample=- sweetfb_hz=60 cpus=8 guamnagpu=12 guamnagpupanic=0 guamnagl=1 guamnarun=0 glenv=FD_MESA_DEBUG=sysmem sweetusb=3 sweetfb_noconsole=1"
 
 # iOS root: downloads the iPhone X 16.7.16 IPSW from Apple inside CI (never committed)
 gh workflow run iosroot.yml -R YOU/ios-guamna
 ```
 
 `shim.yml` rebuilds just the boot image (with other boot-args) from the latest kernel in a couple of minutes, no Mac
-needed. The Himax touch firmware is downloaded inside CI from a pinned LineageOS vendor commit (SHA-256 checked) and
+needed. `xnu.yml` and `mesa.yml` take `-f runner=self-hosted` for a Mac of your own (a full kernel in ~4 minutes, see
+[`docs/SELF_HOSTED_MAC.md`](docs/SELF_HOSTED_MAC.md)). The Himax touch firmware is downloaded inside CI from a pinned LineageOS vendor commit (SHA-256 checked) and
 is never committed.
 
 ### 2. Flash the root and boot
@@ -80,8 +90,8 @@ fastboot reboot bootloader
 fastboot boot shim-boot-guamna-kernel.img           # temporary; nothing is flashed
 ```
 
-The first boot sits on the Apple logo for a few minutes, then the lock screen appears. Swipe up slowly to unlock.
-Hold Power + Volume down to get back to the bootloader. To make it boot by itself, `fastboot flash boot_b` the same
+The first boot sits on the Apple logo for a few minutes, then the lock screen appears. Swipe up to unlock. When the
+screen goes dark, tap it to wake it. Hold Power + Volume down to get back to the bootloader. To make it boot by itself, `fastboot flash boot_b` the same
 image (keep your backup of `boot_b`).
 
 ### Useful boot-args
@@ -91,7 +101,11 @@ image (keep your backup of `boot_b`).
 | `rd=emmcroot0 emmcrw=1 rootrw=1` | Root on `userdata`, writable |
 | `cpus=8` | All cores; `cpus=4` = the four A53s only, `cpus=1` = safe fallback |
 | `sweetfb_hz=60` | How often the kernel copies the frame to the panel (20–60) |
-| `sweetfb_noconsole=1` | Stop drawing kernel text over the GUI |
+| `sweetfb_noconsole=1` | Stop drawing kernel text once the GUI shows its first frame (the USB log still gets everything) |
+| `guamnagpu=12 guamnagl=1 glenv=FD_MESA_DEBUG=sysmem` | Bring the Adreno up and have CoreAnimation render on it (needs the Mesa files from `mesa.yml`) |
+| `sweetusb=3` | Kernel log as a USB serial port; run `powershell -ExecutionPolicy Bypass -File tools\guamna-log.ps1` on the PC |
+| `consolefilter=WORD,...` | On screen, only log lines containing one of the words (`=1`: GPU/crash defaults) |
+| `gltrace=N-M`, `glframes=1`, ... | GL call tracing in backboardd (list at the top of `gpu/eagl/eagl.c`) |
 | `guamnatouch=0` | Disable the touch driver |
 | `guamnatouchlog=1 guamnatouchnohid=1` | Touch diagnostics on screen instead of input to iOS |
 | `guamnatouchzf=0` | Old (Motorola FlashMode=0) touch start-up path, for comparison |
@@ -100,13 +114,15 @@ image (keep your backup of `boot_b`).
 
 | Path | What |
 | --- | --- |
-| `xnu/patches/` | XNU patch series, applied in order by CI. `0082`–`0094` are guamna's (below) |
+| `xnu/patches/` | XNU patch series, applied in order by CI. `0082` onward are guamna's (below) |
+| `gpu/mesa/`, `gpu/eagl/` | Mesa freedreno for iOS (HakiOS Darwin patches, OSMesa ES profile); the EAGLContext replacement for backboardd |
 | `shim/` | Bare-metal boot shim packed as an Android boot image v2 |
 | `tools/mkadt.py` | Builds the Apple Device Tree (`--board guamna`) from the live FDT facts + iPhone X identity |
 | `tools/mkpayload.py` | Packs kernel + ADT + boot-args into the shim payload |
 | `tools/mkiosroot.sh`, `sweet-root-tweaks.py` | Build and tweak the HFS+ iOS root |
 | `tools/fdt-survey.py`, `isa-scan.py` | Read the phone's live device tree; check the kernel for non-ARMv8.0 instructions |
-| `.github/workflows/` | `xnu.yml` kernel, `shim.yml` boot image, `iosroot.yml` root image, `split-root.yml` root in parts |
+| `.github/workflows/` | `xnu.yml` kernel, `shim.yml` boot image, `mesa.yml` Mesa + GL library (and `job=crash`: name a crash's shared-cache addresses), `iosroot.yml` root image, `split-root.yml` root in parts |
+| `tools/guamna-log.ps1`, `sweet-crash.py` | Save the USB log on Windows; symbolicate `CRASH` lines |
 | `docs/PORTING_GUAMNA.md` | What differs from sweet and how each part was ported |
 | `docs/README-sweet.md` | The original ios-sweet README (Redmi Note 10 Pro) |
 | `NOTES.md` | Engineering log: every boot, CI run, result and decision |
@@ -124,6 +140,15 @@ Not in git: partition backups, live device trees, Apple firmware and root images
 | 0089–0090 | Interrupt bring-up diagnostics; GIC redistributor re-enable |
 | 0092 | Scale the 1125×2436 iPhone X canvas to the 720×1600 panel |
 | 0093–0094 | Himax HX83102D touch: SPI probe, zero-flash firmware upload, sense-on, events as HID touches |
+| 0095–0098, 0100 | Adreno 610 bring-up: GCC/GPUCC clocks, CX/GX power, SMMU context bank + page tables, microcode, ring; HakiosGPU service; 320 MHz |
+| 0097, 0099 | Read files from other eMMC partitions; put the GPU files (Mesa, GL library) on the root at boot |
+| 0101 | IOSurfaces as GPU buffers (SweetSurface ↔ HakiosGPU), display waits for the GPU's frame |
+| 0102 | `guamnagl=1`: inject `libguamna-gl.dylib` into backboardd (env at exec + AMFI dyld policy) |
+| 0103 | `consolefilter=` on-screen log filter |
+| 0104 | `sweetusb=3`: DWC3 device mode as a CDC-ACM serial port streaming the kernel log |
+| 0105–0106 | IOSurface: refuse unimplemented wrap selectors (backboardd crash); copy `IOSurfaceAddress` pixels (blank icons) |
+| 0107, 0109 | Touch: no false lifts between reports; interrupt pulses latched in the TLMM (quick taps) |
+| 0108 | Tap to wake: a touch while the display sleeps is a side-button press |
 
 ## Key hardware facts
 
@@ -132,7 +157,9 @@ Not in git: partition backups, live device trees, Apple firmware and root images
 - Touch: Himax HX83102D on QUP0 SE2 SPI (`0x04a88000`), CS0, mode 3; IRQ GPIO 67, reset GPIO 66. Zero-flash firmware
   `hlt_Himax_firmware.bin`; the fix that made it work was disabling flash reload (`0x10007F00 = 0x9AA9`) and starting
   the firmware without a reset pulse, as the mainline HX83102J zero-flash driver does.
-- GPU: Adreno 610 (`0x05900000`), no GMU.
+- GPU: Adreno 610 (`0x05900000`), no GMU. Mesa reports "FD610"; freedreno's GMEM (tiled) path faults on it (VA 0x600),
+  sysmem works.
+- USB: DWC3 at `0x04e00000`, GCC `0x01400000` (USB30 GDSC `0x1a004`), QSCRATCH `0x04ef8800`.
 
 More in [`NOTES.md`](NOTES.md) and [`docs/PORTING_GUAMNA.md`](docs/PORTING_GUAMNA.md).
 
@@ -141,7 +168,7 @@ More in [`NOTES.md`](NOTES.md) and [`docs/PORTING_GUAMNA.md`](docs/PORTING_GUAMN
 [ios-sweet](https://github.com/dipa-studio/ios-sweet), the project this is ported from. Apple's open-source releases
 (xnu, IOHIDFamily, libpthread, hfs), [BearSSL](https://bearssl.org),
 [blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build), [ipsw](https://github.com/blacktop/ipsw).
-LineageOS's guamna device and kernel trees, and [TheMuppets](https://github.com/TheMuppets) vendor blobs (touch firmware,
+[Mesa](https://mesa3d.org) (freedreno). LineageOS's guamna device and kernel trees, and [TheMuppets](https://github.com/TheMuppets) vendor blobs (touch firmware,
 fetched in CI). [richardbwest/linux-lenovo-tb350fu](https://github.com/richardbwest/linux-lenovo-tb350fu)'s Himax
-zero-flash driver for the touch fix. [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) for the Adreno/Metal
-groundwork the GPU work follows. iOS itself is Apple's and is not distributed here.
+zero-flash driver for the touch fix. [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) for the Adreno groundwork,
+`HakiosGPU`, the Mesa Darwin port and the EAGLContext replacement (MIT) the GPU path is built on. iOS itself is Apple's and is not distributed here.
