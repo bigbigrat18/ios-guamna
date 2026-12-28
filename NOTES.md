@@ -1,6 +1,8 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
 
+**GPU boot 7 (~14:16 UTC, shim run 52311852386, patch v2):** SAME "pas_mem_setup ret 0xffcfffba ans 0" -> real TrustZone refusal, not the patch. Boot 8 image: tools/patch-kernel-gpu-memsetup.py (+ .s source): tries mem_setup as-is, span rounded to 4 KiB, and whole 0x2000 region; panic line shows pa, span, segment range and each ret/answer.
+
 **GPU boot 6 (~14:07 UTC, shim run 52310728473, binary patch v1):** pas_init_image PASSED (TrustZone accepted the zap metadata/signature). Stopped at "pas_mem_setup ret 4291821498 (0xffcfffba) ans 0". Likely cause: patch v1 kept the SMC args in x9-x13 across resumes, but SMCCC 1.0 lets TZ clobber x4-x17 -> resumed with junk args. Patch v2 keeps them on the stack. (The source scm_once reloads args from C variables each iteration, so it is not affected.) If mem_setup still fails with v2, it is a real TZ refusal: check zap span vs the 0x2000 region and the 0x53e15000 choice (picked by name "gpu_region", not by the zap-shader phandle).
 
 **FAST PATH when macOS runners are queued (2026-12-28):** binary-patch the last good kernel and build only the boot image on ubuntu (~90 s, no macOS runner): `gh workflow run shim.yml --ref gpu-time -f payload=kernel -f cmdline="..." -f kernel_patch=tools/<script>.py` (shim takes the newest successful xnu.yml kernel; scripts pin its sha256). tools/patch-kernel-scm-resume.py = boot 5 fix (SMC resume loop in caves over dead _fat_find) on the run-52301082118 kernel -> shim run 52310728473.
