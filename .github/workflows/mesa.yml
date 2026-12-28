@@ -1,0 +1,85 @@
+name: mesa
+# Mesa 25.0.7 Gallium freedreno + OSMesa for arm64 iOS 16 (gpu/mesa/README.md).
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        type: choice
+        options: [macos-15-intel, macos-15, macos-14]
+        default: macos-15-intel
+concurrency:
+  group: mesa-${{ github.ref }}-${{ inputs.runner }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    env:
+      MESA_VERSION: 25.0.7
+      MESA_SHA256: 592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          . "$RUNNER_TEMP/venv/bin/activate"
+          pip install -q meson ninja mako pyyaml packaging
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          brew list bison >/dev/null 2>&1 || brew install bison
+          brew list flex >/dev/null 2>&1 || brew install flex
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          xcrun --sdk iphoneos --show-sdk-path
+      - name: Mesa source (by hash) + HakiOS Darwin patches
+        run: |
+          curl -fsSL -o mesa.tar.xz "https://archive.mesa3d.org/mesa-$MESA_VERSION.tar.xz"
+          echo "$MESA_SHA256  mesa.tar.xz" | shasum -a 256 -c -
+          tar xJf mesa.tar.xz
+          cd mesa-$MESA_VERSION
+          for p in freedreno-darwin.patch darwin-sdk.patch; do patch -p1 --no-backup-if-mismatch < ../gpu/mesa/$p; done
+          cp -r ../gpu/mesa/hakios-drm src/hakios-drm
+      - name: Configure
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CC=$(xcrun --sdk iphoneos -f clang)
+          cat > cross-ios.ini <<INI
+          [binaries]
+          c = ['$CC', '-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=16.0']
+          cpp = ['$CC++', '-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=16.0']
+          objc = ['$CC', '-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=16.0']
+          ar = '$(xcrun --sdk iphoneos -f ar)'
+          strip = '$(xcrun --sdk iphoneos -f strip)'
+          pkg-config = 'false'
+          [host_machine]
+          system = 'darwin'
+          cpu_family = 'aarch64'
+          cpu = 'arm64'
+          endian = 'little'
+          [properties]
+          needs_exe_wrapper = true
+          INI
+          cd mesa-$MESA_VERSION
+          meson setup build --cross-file ../cross-ios.ini --wrap-mode=nofallback \
+            --prefix=/guamna --libdir=lib --buildtype=release -Db_ndebug=true \
+            -Dplatforms= -Dgallium-drivers=freedreno -Dfreedreno-kmds=msm -Dvulkan-drivers= \
+            -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dosmesa=true -Dllvm=disabled \
+            -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
+            -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled \
+            -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= \
+            -Dgallium-va=disabled -Dlmsensors=disabled -Dbuild-tests=false 2>&1 | tail -60 \
+            || { cat build/meson-logs/meson-log.txt | tail -80; exit 1; }
+          test -f build/build.ninja
+      - name: Build libOSMesa
+        run: |
+          cd mesa-$MESA_VERSION
+          ninja -C build src/gallium/targets/osmesa/libOSMesa.8.dylib 2>&1 | tail -40
+          mkdir -p ../out
+          cp build/src/gallium/targets/osmesa/libOSMesa.8.dylib ../out/
+          install_name_tool -id /guamna/lib/libOSMesa.8.dylib ../out/libOSMesa.8.dylib
+          file ../out/libOSMesa.8.dylib; ls -l ../out; otool -L ../out/libOSMesa.8.dylib
+          (cd ../out && shasum -a 256 * > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesa-osmesa-freedreno-ios16-arm64
+          path: out
