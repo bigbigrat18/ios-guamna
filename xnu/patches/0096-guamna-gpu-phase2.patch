@@ -133,7 +133,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  	delay(300000);          /* let the line reach the screen before the access */
  }
  
-@@ -270,6 +371,659 @@
+@@ -270,6 +371,863 @@
  }
  
  static void
@@ -444,12 +444,198 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
 +	return true;
 +}
 +
++/* ---- ext4, read-only (Motorola's modem partition is ext4: fstab.qcom, /vendor/firmware_mnt) ---- */
++static struct {
++	bool on;
++	uint32_t bsize, ipg, isize, dsize, groups;
++	uint64_t gdt;
++} e4;
++static uint8_t e4_blk[4096], e4_blk2[4096], e4_blk3[4096];
++static uint32_t le32(const uint8_t *p);
++
++static int
++e4_read(uint64_t off, void *out, uint32_t len)
++{
++	return guamna_emmc_part_read(fat_part, off, out, len);
++}
++
++static bool
++e4_mount(void)
++{
++	uint8_t sb[1024];
++	if (e4_read(1024, sb, sizeof(sb)) != 0 || (sb[56] | sb[57] << 8) != 0xef53) {
++		return false;
++	}
++	uint32_t log = le32(sb + 24), bpg = le32(sb + 32), blocks = le32(sb + 4), first = le32(sb + 20);
++	uint32_t incompat = le32(sb + 96);
++	e4.bsize = 1024u << log;
++	e4.ipg = le32(sb + 40);
++	e4.isize = (sb[88] | sb[89] << 8) ? (sb[88] | sb[89] << 8) : 128;
++	e4.dsize = (incompat & 0x80) ? (sb[254] | sb[255] << 8) : 32;
++	if (e4.dsize < 32) {
++		e4.dsize = 32;
++	}
++	e4.groups = bpg ? (blocks - first + bpg - 1) / bpg : 0;
++	e4.gdt = (uint64_t)(first + 1) * e4.bsize;
++	if (e4.bsize > sizeof(e4_blk) || e4.ipg == 0 || e4.groups == 0) {
++		snprintf(fat_why, sizeof(fat_why), "%s ext4 bsize %u ipg %u", fat_part, e4.bsize, e4.ipg);
++		return false;
++	}
++	e4.on = true;
++	printf("GUAMNA GPU:   %s: ext4, block %u, %u groups, incompat %#x\n", fat_part, e4.bsize, e4.groups, incompat);
++	return true;
++}
++
++static bool
++e4_inode(uint32_t ino, uint8_t *out /* 256 */)
++{
++	uint8_t gd[64];
++	uint32_t g = (ino - 1) / e4.ipg, idx = (ino - 1) % e4.ipg;
++	if (ino == 0 || g >= e4.groups || e4_read(e4.gdt + (uint64_t)g * e4.dsize, gd, e4.dsize > 64 ? 64 : e4.dsize) != 0) {
++		return false;
++	}
++	uint64_t itable = le32(gd + 8) | (e4.dsize >= 64 ? (uint64_t)le32(gd + 0x28) << 32 : 0);
++	return e4_read(itable * e4.bsize + (uint64_t)idx * e4.isize, out, 256 < e4.isize ? 256 : e4.isize) == 0;
++}
++
++/* Physical block of logical block `lb` of an inode (extents, or the classic direct blocks). */
++static uint64_t
++e4_bmap(const uint8_t *inode, uint32_t lb)
++{
++	uint32_t flags = le32(inode + 32);
++	const uint8_t *node = inode + 40;
++	uint8_t *buf = e4_blk3;
++
++	if (!(flags & 0x80000)) {               /* no extents: 12 direct blocks only (enough for firmware dirs) */
++		return lb < 12 ? le32(inode + 40 + 4 * lb) : 0;
++	}
++	for (int depth = 0; depth < 6; depth++) {
++		if ((node[0] | node[1] << 8) != 0xf30a) {
++			return 0;
++		}
++		uint32_t n = node[2] | node[3] << 8, d = node[6] | node[7] << 8;
++		if (d == 0) {
++			for (uint32_t i = 0; i < n; i++) {
++				const uint8_t *x = node + 12 + 12 * i;
++				uint32_t start = le32(x), len = x[4] | x[5] << 8;
++				if (len > 32768) {
++					len -= 32768;           /* unwritten */
++				}
++				if (lb >= start && lb < start + len) {
++					return ((uint64_t)(x[6] | x[7] << 8) << 32 | le32(x + 8)) + (lb - start);
++				}
++			}
++			return 0;
++		}
++		const uint8_t *pick = NULL;
++		for (uint32_t i = 0; i < n; i++) {
++			const uint8_t *x = node + 12 + 12 * i;
++			if (le32(x) <= lb) {
++				pick = x;
++			}
++		}
++		if (!pick) {
++			return 0;
++		}
++		uint64_t blk = (uint64_t)(pick[8] | pick[9] << 8) << 32 | le32(pick + 4);
++		if (e4_read(blk * e4.bsize, buf, e4.bsize) != 0) {
++			return 0;
++		}
++		node = buf;
++	}
++	return 0;
++}
++
++static uint64_t
++e4_size(const uint8_t *inode)
++{
++	return le32(inode + 4) | (uint64_t)le32(inode + 108) << 32;
++}
++
++/* Inode of `name` in directory inode `dir`; `list` collects names with "zap" or "a6". */
++static uint32_t
++e4_lookup(uint32_t dir, const char *name, char *list, size_t listlen)
++{
++	uint8_t di[256];
++	if (!e4_inode(dir, di)) {
++		return 0;
++	}
++	uint64_t size = e4_size(di);
++	size_t nl = strlen(name);
++	for (uint32_t lb = 0; (uint64_t)lb * e4.bsize < size && lb < 4096; lb++) {
++		uint64_t pb = e4_bmap(di, lb);
++		if (pb == 0 || e4_read(pb * e4.bsize, e4_blk, e4.bsize) != 0) {
++			continue;
++		}
++		for (uint32_t o = 0; o + 8 <= e4.bsize;) {
++			uint32_t ino = le32(e4_blk + o), rl = e4_blk[o + 4] | e4_blk[o + 5] << 8, l = e4_blk[o + 6];
++			if (rl < 8 || o + rl > e4.bsize) {
++				break;
++			}
++			const char *n = (const char *)e4_blk + o + 8;
++			if (ino && l == nl && memcmp(n, name, nl) == 0) {
++				return ino;
++			}
++			if (ino && list && l < 40) {
++				char tmp[41];
++				memcpy(tmp, n, l);
++				tmp[l] = 0;
++				if (strnstr(tmp, "zap", l) || strnstr(tmp, "a6", l)) {
++					size_t ll = strlen(list);
++					if (ll + l + 2 < listlen) {
++						snprintf(list + ll, listlen - ll, "%s ", tmp);
++					}
++				}
++			}
++			o += rl;
++		}
++	}
++	return 0;
++}
++
++static bool
++e4_file(uint32_t dir, const char *name, uint8_t *out, uint32_t max, uint32_t *size, char *list, size_t listlen)
++{
++	uint8_t fi[256];
++	uint32_t ino = e4_lookup(dir, name, list, listlen);
++	if (!ino || !e4_inode(ino, fi)) {
++		return false;
++	}
++	uint64_t sz = e4_size(fi);
++	if (sz > max) {
++		return false;
++	}
++	for (uint32_t pos = 0, lb = 0; pos < sz; lb++) {
++		uint32_t n = MIN((uint32_t)sz - pos, e4.bsize);
++		uint64_t pb = e4_bmap(fi, lb);
++		if (pb == 0 || e4_read(pb * e4.bsize, e4_blk2, e4.bsize) != 0) {
++			return false;
++		}
++		memcpy(out + pos, e4_blk2, n);
++		pos += n;
++	}
++	*size = (uint32_t)sz;
++	return true;
++}
++
++static uint32_t e4_image;
++
 +static uint32_t image_clus;
 +
 +static bool
 +zap_file_read(const char *name11, uint8_t *out, uint32_t *size)
 +{
 +	uint32_t c = 0, sz = 0;
++	if (e4.on) {
++		/* "A610_ZAPB02" -> "a610_zap.b02" */
++		char n[16];
++		snprintf(n, sizeof(n), "a610_zap.%c%c%c", name11[8] | 0x20, name11[9], name11[10]);
++		if (!e4_file(e4_image, n, out, ZAPBUF_BYTES, size, NULL, 0)) {
++			printf("GUAMNA GPU:   could not read %s\n", n);
++			return false;
++		}
++		return true;
++	}
 +	if (!fat_find(image_clus, name11, &c, &sz, NULL, 0) || !fat_read(c, sz, out, ZAPBUF_BYTES)) {
 +		printf("GUAMNA GPU:   could not read %.11s\n", name11);
 +		return false;
@@ -501,15 +687,15 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
 +	char why_all[160] = "";
 +	bool mounted = false;
 +	if (PE_parse_boot_argn("guamnamodem", fat_part, sizeof(fat_part))) {
-+		mark("8z: FAT on %s", fat_part);
-+		mounted = fat_mount();
++		mark("8z: ext4/FAT on %s", fat_part);
++		mounted = e4_mount() || fat_mount();
 +		strlcpy(why_all, fat_why, sizeof(why_all));
 +	} else {
 +		for (unsigned i = 0; i < 3 && !mounted; i++) {
 +			strlcpy(fat_part, parts[i], sizeof(fat_part));
 +			fat_base = 0;
-+			mark("8z: FAT on %s", fat_part);
-+			mounted = fat_mount();
++			mark("8z: ext4/FAT on %s", fat_part);
++			mounted = e4_mount() || fat_mount();
 +			if (!mounted) {
 +				size_t l = strlen(why_all);
 +				snprintf(why_all + l, sizeof(why_all) - l, "%s%s", l ? "; " : "", fat_why);
@@ -519,6 +705,19 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
 +	if (!mounted) {
 +		snprintf(gg_sum, sizeof(gg_sum), "%s", why_all);
 +		return false;
++	}
++	if (e4.on) {
++		e4_image = e4_lookup(2, "image", list, sizeof(list));
++		if (!e4_image) {
++			snprintf(gg_sum, sizeof(gg_sum), "no image/ dir in ext4 %s", fat_part);
++			return false;
++		}
++		list[0] = 0;
++		if (!e4_file(e4_image, "a610_zap.mdt", zap_file, ZAPBUF_BYTES, &mdt_size, list, sizeof(list))) {
++			snprintf(gg_sum, sizeof(gg_sum), "no a610_zap.mdt in %s/image; saw: %s", fat_part, list[0] ? list : "-");
++			return false;
++		}
++		goto have_mdt;
 +	}
 +	if (!fat_find(0, "IMAGE      ", &image_clus, &sz, NULL, 0)) {
 +		snprintf(gg_sum, sizeof(gg_sum), "no IMAGE dir on %s", fat_part);
@@ -530,6 +729,11 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
 +	}
 +	if (!fat_read(c, mdt_size, zap_file, ZAPBUF_BYTES) || mdt_size < 52) {
 +		snprintf(gg_sum, sizeof(gg_sum), "mdt read failed (%u)", mdt_size);
++		return false;
++	}
++have_mdt:
++	if (mdt_size < 52) {
++		snprintf(gg_sum, sizeof(gg_sum), "mdt too small (%u)", mdt_size);
 +		return false;
 +	}
 +	const uint8_t *eh = zap_file;
@@ -793,7 +997,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  gg_thread(void *arg, wait_result_t wr_unused __unused)
  {
  	int steps = (int)(uintptr_t)arg, stop = 0, at = 0;
-@@ -280,7 +1034,7 @@
+@@ -280,7 +1238,7 @@
  	gcc = ml_io_map(GG_GCC_PA, 0x80000);
  	gpucc = ml_io_map(GG_GPUCC_PA, 0x9000);
  	gpu = ml_io_map(GG_GPU_PA, 0x40000);
@@ -802,7 +1006,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  	if (steps >= 1) {
  		at = 1;
  		step1_read();
-@@ -300,12 +1054,50 @@
+@@ -300,12 +1258,50 @@
  	if (ok && steps >= 5) {
  		at = 5;
  		ok = step5_core();
@@ -856,7 +1060,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  	}
  	thread_terminate(current_thread());
  }
-@@ -329,5 +1121,10 @@
+@@ -329,5 +1325,10 @@
  	if (kernel_thread_start(gg_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	}
