@@ -133,7 +133,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  	delay(300000);          /* let the line reach the screen before the access */
  }
  
-@@ -270,6 +371,892 @@
+@@ -270,6 +371,906 @@
  }
  
  static void
@@ -835,10 +835,24 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
 +	if (reloc) {
 +		mark("8z: scm pas_mem_setup");
 +		ans = ~0ull;
-+		r = scm3(SCM_CALL(2, 2), 3, PAS_GPU, zap_pa, max_a - min_a, &ans);
-+		printf("GUAMNA GPU:   pas_mem_setup %#llx+%#llx: ret %lld answer %#llx\n", zap_pa, max_a - min_a, r, ans);
++		/*
++		 * The phone's TrustZone refuses the bare span (0xffcfffba on boots 6/7) and accepted a
++		 * 4 KiB-rounded span or the whole reserved region on boot 8: try those in that order.
++		 */
++		uint64_t sizes[3] = { (max_a - min_a + 0xfff) & ~0xfffull, zap_size, max_a - min_a };
++		int64_t rs[3] = { -1, -1, -1 };
++		uint64_t as[3] = { ~0ull, ~0ull, ~0ull };
++		for (int k = 0; k < 3; k++) {
++			rs[k] = r = scm3(SCM_CALL(2, 2), 3, PAS_GPU, zap_pa, sizes[k], &ans);
++			as[k] = ans;
++			printf("GUAMNA GPU:   pas_mem_setup %#llx+%#llx: ret %lld answer %#llx\n", zap_pa, sizes[k], r, ans);
++			if (r == 0 && ans == 0) {
++				break;
++			}
++		}
 +		if (r != 0 || ans != 0) {
-+			snprintf(gg_sum, sizeof(gg_sum), "pas_mem_setup ret %lld ans %#llx", r, ans);
++			snprintf(gg_sum, sizeof(gg_sum), "mem_setup pa %llx seg %llx..%llx: %llx/%llx %llx/%llx %llx/%llx", zap_pa, min_a, max_a,
++			    rs[0], as[0], rs[1], as[1], rs[2], as[2]);
 +			return false;
 +		}
 +		reloc_base = min_a;
@@ -1026,7 +1040,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  gg_thread(void *arg, wait_result_t wr_unused __unused)
  {
  	int steps = (int)(uintptr_t)arg, stop = 0, at = 0;
-@@ -280,7 +1267,7 @@
+@@ -280,7 +1281,7 @@
  	gcc = ml_io_map(GG_GCC_PA, 0x80000);
  	gpucc = ml_io_map(GG_GPUCC_PA, 0x9000);
  	gpu = ml_io_map(GG_GPU_PA, 0x40000);
@@ -1035,7 +1049,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  	if (steps >= 1) {
  		at = 1;
  		step1_read();
-@@ -300,12 +1287,50 @@
+@@ -300,12 +1301,50 @@
  	if (ok && steps >= 5) {
  		at = 5;
  		ok = step5_core();
@@ -1089,7 +1103,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  	}
  	thread_terminate(current_thread());
  }
-@@ -329,5 +1354,10 @@
+@@ -329,5 +1368,10 @@
  	if (kernel_thread_start(gg_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	}
