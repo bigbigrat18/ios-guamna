@@ -182,6 +182,10 @@ jobs:
             mkdir -p "$RUNNER_TEMP/files/bin" "$RUNNER_TEMP/files/lib"
             cp "$RUNNER_TEMP/gf/gl_test" "$RUNNER_TEMP/gf/guamna-run" "$RUNNER_TEMP/files/bin/"
             cp "$RUNNER_TEMP/gf/libOSMesa.8.dylib" "$RUNNER_TEMP/files/lib/"
+            if [ -f "$RUNNER_TEMP/mesa/libguamna-gl.dylib" ]; then
+              cp "$RUNNER_TEMP/mesa/libguamna-gl.dylib" "$RUNNER_TEMP/files/lib/" && chmod u+w "$RUNNER_TEMP/files/lib/libguamna-gl.dylib"
+              python3 tools/macho-adhoc-sign.py "$RUNNER_TEMP/files/lib/libguamna-gl.dylib"
+            fi
             ls -lR "$RUNNER_TEMP/files"
             FILES=(--files "$RUNNER_TEMP/files")
           fi

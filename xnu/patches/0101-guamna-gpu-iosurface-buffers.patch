@@ -1,0 +1,203 @@
+diff -ruN a/iokit/Kernel/arm/HakiosGPU.cpp b/iokit/Kernel/arm/HakiosGPU.cpp
+--- a/iokit/Kernel/arm/HakiosGPU.cpp	2026-12-28 18:46:46.091112943 +0000
++++ b/iokit/Kernel/arm/HakiosGPU.cpp	2026-12-28 18:46:46.095859075 +0000
+@@ -53,25 +53,18 @@
+ #include <sys/signal.h>
+ 
+ /*
+- * guamna: IOSurfaces are SweetSurface here, not HakiOS's MiniIOSurface. Until the two are joined,
+- * a buffer cannot be an IOSurface's memory (kHakiosSurface answers unsupported); this stands in.
+- */
+-struct minisurf_shared_stub {
+-	uint32_t seed;
+-};
+-struct MiniIOSurface {
+-	uint32_t drawn;
+-	volatile uint32_t shownReading;
+-	IOMemoryDescriptor * snapshot;
+-	uint32_t snapshotSeed;
+-	void retain(void) const {}
+-	bool refreshSnapshot(void) { return false; }
+-	struct minisurf_shared_stub * shared(void) { return NULL; }
+-};
+-static inline void MiniIOSurfaceDrop(MiniIOSurface *) {}
++ * guamna: IOSurfaces are SweetSurface (iokit/Kernel/arm/SweetSurface.cpp), not HakiOS's MiniIOSurface.
++ * A SweetSurface's pixels are always kernel memory (an IOBufferMemoryDescriptor, or the panel's
++ * physical memory) from offset 0: no state page before them, no surfaces made around a program's
++ * own memory, so no snapshots. It carries the few fields the GPU keeps per surface (SweetSurface.h).
++ */
++#include "SweetSurface.h"
++typedef SweetSurface MiniIOSurface;
++static inline MiniIOSurface * MiniIOSurfaceCopy(uint32_t id) { return sweet_surface_copy(id); }
++static inline void MiniIOSurfaceDrop(MiniIOSurface * s) { if (s != NULL) { s->release(); } }
+ static inline void MiniIOSurfaceReport(uint64_t * count, uint64_t * bytes, uint64_t * kept) { *count = *bytes = *kept = 0; }
+ static inline void MiniIOSurfaceLockReport(uint64_t * a, uint64_t * b, uint64_t * c) { *a = *b = *c = 0; }
+-bool MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
++extern "C" bool MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+ #include <vm/vm_kern.h>                 /* kmem_alloc for the allocation diagnostic (gemNew) */
+ extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
+ 
+@@ -1753,8 +1746,63 @@
+ IOReturn
+ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
+ {
+-	(void) request;
+-	return kIOReturnUnsupported;
++	MiniIOSurface * s = MiniIOSurfaceCopy(request->surface);
++	struct gpu_buffer * b = NULL;
++	uint64_t size, began = mach_absolute_time();
++
++	if (s == NULL) {
++		return kIOReturnNotFound;
++	}
++	size = round_page_64(s->allocSize);
++	if (s->memory == NULL || size == 0 || size > GPU_BUFFER_MAX || s->memory->getLength() < s->allocSize) {
++		MiniIOSurfaceDrop(s);
++		return kIOReturnNoMemory;
++	}
++	/*
++	 * (the GPU's buffer runs past the surface: freedreno lays an image out with its height aligned to four
++	 * rows; the pages past the end repeat the last one of the surface)
++	 */
++	uint64_t mapped = round_page_64(size + 4 * (uint64_t) s->bytesPerRow) + PAGE_SIZE;
++
++	request->size = mapped;
++	request->offset = s->offset;
++	request->rowBytes = s->bytesPerRow;
++	request->width = s->width;
++	request->height = s->height;
++	request->pixelFormat = s->pixelFormat;
++	request->planes = s->planeCount;
++	if (request->handle == kHakiosDescribe) {
++		request->handle = 0;
++		MiniIOSurfaceDrop(s);
++		return kIOReturnSuccess;
++	}
++	uintptr_t kernel = s->kernelAddress();          /* (before the lock: it may map) */
++
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
++		if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
++			b = &fBuffers[i];
++			request->handle = i + 1;
++			break;
++		}
++	}
++	if (b != NULL) {
++		MiniIOSurfaceDrop(s);
++	} else if ((b = newBuffer(s->memory, 0, mapped, 0, &request->handle, 0, s->allocSize)) != NULL) {
++		s->memory->retain();
++		b->memory = s->memory;
++		b->kernel = (uint8_t *) kernel;
++		b->flushSize = kernel != 0 ? s->allocSize : 0;
++		b->surface = s;
++		gGPUStat.surfaces++;
++	}
++	gGPUStat.taking += mach_absolute_time() - began;
++	IOLockUnlock(gGPULock);
++	if (b == NULL) {
++		MiniIOSurfaceDrop(s);
++		return kIOReturnNoMemory;
++	}
++	return kIOReturnSuccess;
+ }
+ 
+ /*
+@@ -1987,7 +2035,7 @@
+ 		b->flushed = fFlushes;
+ 		if (b->surface != NULL) {
+ 			MiniIOSurface * s = b->surface;
+-			uint32_t seed = s->shared()->seed;
++			uint32_t seed = sweet_surface_seed_value(s);
+ 
+ 			/* a snapshot of its maker's memory (MiniIOSurface.h): taken again only when the maker has written the
+ 			 * surface under a lock since, and then out of the cache; never merely because time has passed, which
+diff -ruN a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-28 18:46:46.089638147 +0000
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-28 18:46:46.094659778 +0000
+@@ -143,6 +143,9 @@
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
+ static AppleCLCD *gSweetCLCD;   /* the panel, for MiniIOMobileFramebufferShow() */
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++extern "C" bool MiniIOSurfaceDrawn(SweetSurface *surface, uint64_t milliseconds);     /* HakiosGPU.cpp */
++#endif
+ 
+ class IOMobileFramebufferUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
+@@ -484,6 +487,14 @@
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++		/* drawn by the GPU (HakiosGPU.cpp): its last drawing done first (30 ms at most), and no new one
++		 * into it while it is copied (the mapping below is write-combined: no stale cache to read) */
++		s->shownReading = 1;
++		if (s->drawn != 0) {
++			(void)MiniIOSurfaceDrawn(s, 30);
++		}
++#endif
+ 		uintptr_t src = s->kernelAddress();
+ 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+ 		if (w <= 0 || h <= 0) {
+@@ -498,6 +509,7 @@
+ 		}
+ 		if (fScaled) {
+ 			presentScaled(s, sx, sy, dx, dy, w, h);
++			s->shownReading = 0;
+ 			s->release();
+ 			continue;
+ 		}
+@@ -539,6 +551,7 @@
+ 				    (size_t)w * 4);
+ 			}
+ 		}
++		s->shownReading = 0;
+ 		s->release();
+ 	}
+ }
+diff -ruN a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp	2026-12-28 18:46:46.087289227 +0000
++++ b/iokit/Kernel/arm/SweetSurface.cpp	2026-12-28 18:46:46.093513910 +0000
+@@ -110,6 +110,12 @@
+ 	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_SEED);
+ }
+ 
++uint32_t
++sweet_surface_seed_value(SweetSurface *s)
++{
++	return s->state != NULL ? *(volatile uint32_t *)sweet_surface_seed(s) : 0;
++}
++
+ /*
+  * Give the surface an id and a table slot; the table holds one retain and a
+  * user count (creators, client mappings, kernel holders). Lock held.
+diff -ruN a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+--- a/iokit/Kernel/arm/SweetSurface.h	2026-12-28 18:46:46.085952458 +0000
++++ b/iokit/Kernel/arm/SweetSurface.h	2026-12-28 18:46:46.092388289 +0000
+@@ -40,6 +40,15 @@
+ 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
+ 
++	/* The GPU service's (HakiosGPU.cpp, guamna): the fence of the last submission that drew into the
++	 * surface, the display copying it (submissions that would draw into it wait), and HakiOS's
++	 * snapshot of a maker's own memory (never here: SweetSurface memory is always the kernel's). */
++	volatile uint32_t         drawn;
++	volatile uint32_t         shownReading;
++	IOBufferMemoryDescriptor *snapshot;
++	uint32_t                  snapshotSeed;
++	bool refreshSnapshot() { return false; }
++
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+@@ -58,6 +67,9 @@
+ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
+     uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
+ 
++/* The surface's seed (bumped at every unlock for writing), as the GPU service compares it. */
++uint32_t sweet_surface_seed_value(SweetSurface *s);
++
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+ 

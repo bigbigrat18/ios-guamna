@@ -5,7 +5,7 @@ on:
     inputs:
       runner:
         type: choice
-        options: [macos-15-intel, macos-15, macos-14]
+        options: [macos-15-intel, macos-15, macos-14, self-hosted]
         default: macos-15-intel
       job:
         description: mesa = build libOSMesa; gputest = the phone's GPU test programs + libOSMesa of run mesa_run
@@ -21,7 +21,7 @@ concurrency:
 jobs:
   build:
     if: inputs.job != 'gputest'
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","macOS","ARM64","guamna-mac"]') || inputs.runner }}
     timeout-minutes: 90
     env:
       MESA_VERSION: 25.0.7
@@ -30,6 +30,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Tools
         run: |
+          [ -x /opt/homebrew/bin/brew ] && eval "$(/opt/homebrew/bin/brew shellenv)" && echo /opt/homebrew/bin >> "$GITHUB_PATH"
           python3 -m venv "$RUNNER_TEMP/venv"
           . "$RUNNER_TEMP/venv/bin/activate"
           pip install -q meson ninja mako pyyaml packaging
@@ -42,11 +43,12 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
       - name: Mesa source (by hash) + HakiOS Darwin patches
         run: |
+          rm -rf mesa-$MESA_VERSION mesa.tar.xz out
           curl -fsSL -o mesa.tar.xz "https://archive.mesa3d.org/mesa-$MESA_VERSION.tar.xz"
           echo "$MESA_SHA256  mesa.tar.xz" | shasum -a 256 -c -
           tar xJf mesa.tar.xz
           cd mesa-$MESA_VERSION
-          for p in freedreno-darwin.patch darwin-sdk.patch; do patch -p1 --no-backup-if-mismatch < ../gpu/mesa/$p; done
+          for p in freedreno-darwin.patch darwin-sdk.patch osmesa-es-profile.patch; do patch -p1 --no-backup-if-mismatch < ../gpu/mesa/$p; done
           cp -r ../gpu/mesa/hakios-drm src/hakios-drm
       - name: Configure
         run: |
@@ -87,7 +89,21 @@ jobs:
           cp build/src/gallium/targets/osmesa/libOSMesa.8.dylib ../out/
           install_name_tool -id /guamna/lib/libOSMesa.8.dylib ../out/libOSMesa.8.dylib
           file ../out/libOSMesa.8.dylib; ls -l ../out; otool -L ../out/libOSMesa.8.dylib
-          (cd ../out && shasum -a 256 * > SHA256SUMS)
+      - name: libguamna-gl.dylib (HakiOS's EAGLContext stand-in for backboardd, gpu/eagl)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CC="xcrun --sdk iphoneos clang -arch arm64 -isysroot $SDK -miphoneos-version-min=16.0 -O2"
+          mkdir -p eaglgen
+          nm -gU out/libOSMesa.8.dylib | awk '{print substr($3,2)}' | grep '^gl' > eaglgen/exported-gl.txt
+          python3 gpu/eagl/mkeagl.py gpu/eagl/eagl_slots.txt mesa-$MESA_VERSION/src/mapi/glapi/registry/gl.xml \
+            eaglgen/exported-gl.txt gpu/eagl/eagl.c > eaglgen/eagl_gen.h
+          $CC -dynamiclib -install_name /guamna/lib/libguamna-gl.dylib -Ieaglgen -Igpu/eagl -Wno-deprecated-declarations \
+            -framework CoreFoundation -framework IOKit -framework IOSurface -lobjc out/libOSMesa.8.dylib \
+            -o out/libguamna-gl.dylib gpu/eagl/eagl.c gpu/eagl/gl_osmesa.c 2>&1 | grep -E "error|warning: (implicit|incompatible)" | head -40
+          test -f out/libguamna-gl.dylib
+          codesign -f -s - out/libguamna-gl.dylib
+          otool -L out/libguamna-gl.dylib
+          (cd out && shasum -a 256 * > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: mesa-osmesa-freedreno-ios16-arm64

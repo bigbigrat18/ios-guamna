@@ -1,0 +1,22 @@
+diff -ruN a/src/gallium/frontends/osmesa/osmesa.c b/src/gallium/frontends/osmesa/osmesa.c
+--- a/src/gallium/frontends/osmesa/osmesa.c	2026-12-28 18:49:35.279704982 +0000
++++ b/src/gallium/frontends/osmesa/osmesa.c	2026-12-28 18:49:35.291815004 +0000
+@@ -615,7 +615,8 @@
+       case OSMESA_PROFILE:
+          profile = attribList[i+1];
+          if (profile != OSMESA_CORE_PROFILE &&
+-             profile != OSMESA_COMPAT_PROFILE)
++             profile != OSMESA_COMPAT_PROFILE &&
++             profile != 0x38 /* OSMESA_ES_PROFILE: guamna, OpenGL ES 2/3 for the window server */)
+             return NULL;
+          break;
+       case OSMESA_CONTEXT_MAJOR_VERSION:
+@@ -664,6 +665,8 @@
+    memset(&attribs, 0, sizeof(attribs));
+    attribs.profile = (profile == OSMESA_CORE_PROFILE)
+       ? API_OPENGL_CORE : API_OPENGL_COMPAT;
++   if (profile == 0x38)
++      attribs.profile = version_major >= 2 ? API_OPENGLES2 : API_OPENGLES;
+    attribs.major = version_major;
+    attribs.minor = version_minor;
+    attribs.flags = 0;  /* ST_CONTEXT_FLAG_x */
