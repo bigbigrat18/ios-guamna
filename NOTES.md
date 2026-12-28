@@ -1,6 +1,8 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
 
+**GPU boot 5 (~13:41 UTC, run 52301082118):** ext4 reader WORKS (a610_zap.mdt found on modem_b and parsed), SMMU BYP. Stopped at "pas_init_image ret 1 ans 0x82": x0=1 is QCOM_SCM_INTERRUPTED (TrustZone preempted the signature check), not a refusal; our SMC wrapper did not resume. Fix: resume loop (x0=1, session in x6, as Linux __scm_smc_do_quirk / HakiOS scm.h) + busy (-12) retry 20x30 ms.
+
 **GPU boot 4 (~03:20 UTC, run 52211768818):** modem_b and modem_a read fine but sector 0 = zeros ("not FAT: 00 00 00"); partition "modem" does not exist (err 2). Cause: Motorola's modem partition is EXT4 (LineageOS guamna fstab.qcom: by-name/modem -> /vendor/firmware_mnt ext4 ro, slotselect). Fix: read-only ext4 reader in guamna_gpu.c (superblock, 32/64-byte group descriptors, extents incl. index nodes, linear dir scan) -> image/a610_zap.mdt + .bNN.
 
 **GPU boot 3 (2026-12-28 ~02:50 UTC, xnu run 52207665826):** SMMU fix WORKS: smr0 0x80010000, s2cr 0x4 (cb4), cb4 sctlr 0, cbar 0x10000 -> "BYP". zap-mem from stock DTB = gpu_region@53e15000 +0x2000. Step 8 failed "modem_b not FAT/readable" (read error vs not-FAT unknown). Next build: precise reason in the panic line (read err / first bytes), MBR-wrapped FAT handled, tries modem_b, modem_a, modem.
