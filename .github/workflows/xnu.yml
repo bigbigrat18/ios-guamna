@@ -109,11 +109,22 @@ jobs:
           if [ ! -d "$KDK" ]; then
             URL=$(curl -s https://raw.githubusercontent.com/dortania/KdkSupportPkg/gh-pages/manifest.json | jq -r '.[] | select(.name=="Kernel Debug Kit 13.5 build 22G74") | .url')
             curl -fL --max-time 1800 -o "$RUNNER_TEMP/KDK.dmg" "$URL"
-            MNT="$RUNNER_TEMP/kdkmnt"; mkdir -p "$MNT"
-            hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$RUNNER_TEMP/KDK.dmg"
-            rm -rf "$RUNNER_TEMP/kdkx"
-            pkgutil --expand-full "$MNT/KernelDebugKit.pkg" "$RUNNER_TEMP/kdkx"
-            hdiutil detach "$MNT"
+            rm -rf "$RUNNER_TEMP/kdkx" "$RUNNER_TEMP/kdkdmg"
+            # mount where macOS chooses (a mount point on the external drive was refused); else unpack with 7-Zip
+            MNT=$(hdiutil attach -nobrowse -readonly -plist "$RUNNER_TEMP/KDK.dmg" 2>/dev/null | plutil -extract system-entities xml1 -o - - 2>/dev/null | grep -A1 '<key>mount-point</key>' | grep -o '<string>[^<]*' | sed 's/<string>//' | head -1 || true)
+            if [ -n "$MNT" ] && [ -f "$MNT/KernelDebugKit.pkg" ]; then
+              echo "KDK image mounted at $MNT"
+              pkgutil --expand-full "$MNT/KernelDebugKit.pkg" "$RUNNER_TEMP/kdkx"
+              hdiutil detach "$MNT" || hdiutil detach -force "$MNT" || true
+            else
+              echo "hdiutil attach failed: unpacking the image with 7-Zip"
+              command -v 7zz >/dev/null || brew install sevenzip
+              7zz x -y -o"$RUNNER_TEMP/kdkdmg" "$RUNNER_TEMP/KDK.dmg" >/dev/null || true
+              pkg=$(find "$RUNNER_TEMP/kdkdmg" -name KernelDebugKit.pkg | head -1)
+              [ -n "$pkg" ] || { echo "::error::no KernelDebugKit.pkg in the image"; find "$RUNNER_TEMP/kdkdmg" -maxdepth 3 | head -30; exit 1; }
+              pkgutil --expand-full "$pkg" "$RUNNER_TEMP/kdkx"
+              rm -rf "$RUNNER_TEMP/kdkdmg"
+            fi
             found=$(find "$RUNNER_TEMP/kdkx" -maxdepth 8 -type d -name 'KDK_13.5_22G74.kdk' | head -1)
             [ -n "$found" ] || { echo "::error::no KDK in the pkg"; find "$RUNNER_TEMP/kdkx" -maxdepth 6 -type d | head -40; exit 1; }
             mv "$found" "$KDK"
@@ -183,6 +194,7 @@ jobs:
         if: always()
         run: |
           mkdir -p out/kdk-libs
+          shopt -s nullglob
           for lib in ${KDKROOT:-/Library/Developer/KDKs/*}/System/Library/KernelSupport/lib*.a; do
             b=$(basename "$lib" .a)
             ar t "$lib" > "out/kdk-libs/$b.members.txt" 2>&1 || true
