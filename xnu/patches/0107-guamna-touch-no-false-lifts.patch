@@ -1,0 +1,45 @@
+--- a/bsd/dev/guamna_touch.c
++++ b/bsd/dev/guamna_touch.c
+@@ -863,10 +863,19 @@
+ 	(void)PE_parse_boot_argn("guamnatouchlog", &touchlog, sizeof(touchlog));
+ 	(void)PE_parse_boot_argn("guamnatouchnohid", &nohid, sizeof(nohid));
+ 
++	/*
++	 * While a finger is down the controller is read every 4 ms, INT or not (INT is a short
++	 * pulse that a poll of the pin misses). Between reports such a read answers point count
++	 * 0xff, the same as a lift: taken as one, a swipe became a stream of taps and a slow one
++	 * sprang back. A frame with no points counts as a lift only when INT was low for it, or
++	 * after 120 ms of nothing else.
++	 */
++	uint64_t last_points = 0, lift_after;
++	nanoseconds_to_absolutetime(120 * NSEC_PER_MSEC, &lift_after);
+ 	for (;;) {
+ 		bool irq = !(rd(gt.tlmm, GT_PIN_IRQ * 0x1000u + 4u) & 1u);   /* INT is active low */
+ 		if (!irq && !active) {
+-			gt_sleep(8);
++			gt_sleep(4);
+ 			continue;
+ 		}
+ 		int err = hx_write1(0x11, 0x00);                        /* AHB burst read off */
+@@ -937,6 +946,12 @@
+ 			logged++;
+ 			printf("GUAMNA TOUCH: event cnt %#x mask %#x p0 %d,%d\n", buf[HX_PT_CNT], mask, nx[0], ny[0]);
+ 		}
++		if (mask != 0) {
++			last_points = mach_absolute_time();
++		} else if (active && !irq && mach_absolute_time() - last_points < lift_after) {
++			gt_sleep(4);    /* no report yet, not a lift: keep the fingers where they are */
++			continue;
++		}
+ 		if (nohid) {
+ 			mask = 0;               /* log only: nothing reaches iOS */
+ 		}
+@@ -953,7 +968,7 @@
+ 			}
+ 		}
+ 		active = mask;
+-		gt_sleep(active ? 10 : 2);
++		gt_sleep(active ? 4 : 2);
+ 	}
+ }
+ 
