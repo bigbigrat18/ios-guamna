@@ -1,0 +1,30 @@
+--- a/bsd/dev/guamna_touch.c
++++ b/bsd/dev/guamna_touch.c
+@@ -897,10 +897,25 @@
+ 	 */
+ 	uint64_t last_points = 0, lift_after;
+ 	nanoseconds_to_absolutetime(120 * NSEC_PER_MSEC, &lift_after);
++	/*
++	 * INT's pulses are latched by the TLMM (msm pinctrl layout: INTR_CFG +8, INTR_STATUS +0xc;
++	 * falling edge = detection 1 at bit 2, polarity bit 1 clear; RAW_STATUS_EN bit 4; ENABLE
++	 * bit 0 left clear: no interrupt reaches the processor). Only the pin's level was read,
++	 * every 4 ms when idle: a quick tap's pulses fell between reads and it went unseen, a held
++	 * finger or a slow swipe got through by its many reports.
++	 */
++	const uint32_t cfg_at = GT_PIN_IRQ * 0x1000u + 8u, status_at = GT_PIN_IRQ * 0x1000u + 0xcu;
++	wr(gt.tlmm, cfg_at, (rd(gt.tlmm, cfg_at) & ~(1u | 2u | (3u << 2))) | (1u << 2) | (1u << 4));
++	wr(gt.tlmm, status_at, 0);
++	printf("GUAMNA TOUCH: INT latched (intr_cfg %#x)\n", rd(gt.tlmm, cfg_at));
+ 	for (;;) {
+-		bool irq = !(rd(gt.tlmm, GT_PIN_IRQ * 0x1000u + 4u) & 1u);   /* INT is active low */
++		bool latched = (rd(gt.tlmm, status_at) & 1u) != 0;
++		if (latched) {
++			wr(gt.tlmm, status_at, 0);
++		}
++		bool irq = latched || !(rd(gt.tlmm, GT_PIN_IRQ * 0x1000u + 4u) & 1u);   /* INT is active low */
+ 		if (!irq && !active) {
+-			gt_sleep(4);
++			gt_sleep(2);
+ 			continue;
+ 		}
+ 		int err = hx_write1(0x11, 0x00);                        /* AHB burst read off */
