@@ -1,0 +1,121 @@
+--- /dev/null
++++ b/bsd/dev/guamna_cpufreq.c
+@@ -0,0 +1,90 @@
++/*
++ * Guamna (SM4250 / bengal): the CPU clusters' clock speed.
++ *
++ * The bootloader leaves both clusters at a low row of their frequency table and expects the OS to ask for more
++ * (HakiOS found 300 MHz on its Snapdragons: "everything is slow" without its cpufreq=1). SM4250 has the older
++ * OSM-style cpufreq-hw block (Linux qcom-cpufreq-hw, "qcom,sm6115-cpufreq-hw"): one block per cluster, a
++ * table of rows (clock source, multiplier of 19.2 MHz, core count), and a perf-state register that selects the
++ * row; the hardware switches the clock and the voltage itself. Layout as HakiOS's drivers/board/cpufreq_hw.h
++ * (OSM): enable 0x0, table 0x110 (32 bytes a row), perf state 0x920.
++ *
++ *   guamnacpufreq=0     leave what the bootloader set
++ *   guamnacpufreq=MHZ   the highest row at or under MHZ
++ *   (default)           the top row of each cluster's table
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define GCF_ENABLE      0x000
++#define GCF_TABLE       0x110
++#define GCF_ROW         32
++#define GCF_PERF_STATE  0x920
++#define GCF_ROWS        40
++#define GCF_XO_KHZ      19200
++#define GCF_ALT_KHZ     300000
++
++static const struct {
++	const char *name;
++	vm_offset_t pa;
++} gcf_clusters[] = {
++	{ "cpu0-3 (A53)", 0x0f521000 },
++	{ "cpu4-7 (A73)", 0x0f523000 },
++};
++
++static uint32_t
++gcf_khz(uint32_t entry)
++{
++	return (entry >> 30) ? GCF_XO_KHZ * (entry & 0xff) : GCF_ALT_KHZ;
++}
++
++void guamna_cpufreq_init(void);
++void
++guamna_cpufreq_init(void)
++{
++	uint32_t cap_mhz = ~0u;
++
++	if (PE_parse_boot_argn("guamnacpufreq", &cap_mhz, sizeof(cap_mhz)) && cap_mhz == 0) {
++		printf("GUAMNA CPUFREQ: off (guamnacpufreq=0): clusters stay where the bootloader left them\n");
++		return;
++	}
++	for (unsigned c = 0; c < sizeof(gcf_clusters) / sizeof(gcf_clusters[0]); c++) {
++		vm_offset_t base = ml_io_map(gcf_clusters[c].pa, 0x1000);
++		volatile uint32_t *r = (volatile uint32_t *)base;
++		uint32_t pick = 0, pick_khz = 0, top_khz = 0, rows = 0;
++
++		if ((r[GCF_ENABLE / 4] & 1) == 0) {
++			printf("GUAMNA CPUFREQ: %s: hardware not in charge (enable 0x%x), left alone\n",
++			    gcf_clusters[c].name, r[GCF_ENABLE / 4]);
++			continue;
++		}
++		uint32_t was = r[GCF_PERF_STATE / 4];
++		for (uint32_t row = 0; row < GCF_ROWS; row++) {
++			uint32_t khz = gcf_khz(r[(GCF_TABLE + GCF_ROW * row) / 4]);
++			if (row > 0 && khz <= top_khz) {
++				break;          /* the table ends by repeating its last row */
++			}
++			top_khz = khz;
++			rows = row + 1;
++			if (khz / 1000 <= cap_mhz) {
++				pick = row;
++				pick_khz = khz;
++			}
++		}
++		if (rows == 0 || top_khz < 300000 || top_khz > 3000000) {
++			printf("GUAMNA CPUFREQ: %s: table looks wrong (%u rows, top %u kHz), left alone\n",
++			    gcf_clusters[c].name, rows, top_khz);
++			continue;
++		}
++		uint32_t was_khz = was < rows ? gcf_khz(r[(GCF_TABLE + GCF_ROW * was) / 4]) : 0;
++		r[GCF_PERF_STATE / 4] = pick;
++		__builtin_arm_dsb(0xf);
++		printf("GUAMNA CPUFREQ: %s: %u rows up to %u MHz; was row %u (%u MHz), now row %u (%u MHz) -> reads %u\n",
++		    gcf_clusters[c].name, rows, top_khz / 1000, was, was_khz / 1000, pick, pick_khz / 1000,
++		    r[GCF_PERF_STATE / 4]);
++	}
++}
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -115,6 +115,7 @@
+ bsd/dev/guamna_emmc.c			standard
+ bsd/dev/guamna_touch.c			standard
+ bsd/dev/guamna_gpu.c			standard
++bsd/dev/guamna_cpufreq.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- a/bsd/dev/guamna_emmc.c
++++ b/bsd/dev/guamna_emmc.c
+@@ -57,6 +57,7 @@
+ extern void sweet_sample_start(void);
+ extern void guamna_touch_init(void);
+ extern void guamna_gpu_init(void);
++extern void guamna_cpufreq_init(void);
+ 
+ /* SDHCI registers (offsets from the "hc" region) */
+ #define SD_BLKSIZE_CNT  0x04    /* [15:0] block size, [31:16] block count */
+@@ -1261,6 +1262,7 @@
+ 	se.ready = true;
+ 	printf("GUAMNA eMMC: \"%s\": first sector 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, se.first, se.nsect >> 11, se.writable ? "read-write" : "read-only", se.dma_pa);
++	guamna_cpufreq_init();
+ 	guamna_log_start();
+ 	sweet_sample_start();
+ 	guamna_touch_init();
