@@ -1,6 +1,8 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
 
+**FAST PATH when macOS runners are queued (2026-12-28):** binary-patch the last good kernel and build only the boot image on ubuntu (~90 s, no macOS runner): `gh workflow run shim.yml --ref gpu-time -f payload=kernel -f cmdline="..." -f kernel_patch=tools/<script>.py` (shim takes the newest successful xnu.yml kernel; scripts pin its sha256). tools/patch-kernel-scm-resume.py = boot 5 fix (SMC resume loop in caves over dead _fat_find) on the run-52301082118 kernel -> shim run 52310728473.
+
 **GPU boot 5 (~13:41 UTC, run 52301082118):** ext4 reader WORKS (a610_zap.mdt found on modem_b and parsed), SMMU BYP. Stopped at "pas_init_image ret 1 ans 0x82": x0=1 is QCOM_SCM_INTERRUPTED (TrustZone preempted the signature check), not a refusal; our SMC wrapper did not resume. Fix: resume loop (x0=1, session in x6, as Linux __scm_smc_do_quirk / HakiOS scm.h) + busy (-12) retry 20x30 ms.
 
 **GPU boot 4 (~03:20 UTC, run 52211768818):** modem_b and modem_a read fine but sector 0 = zeros ("not FAT: 00 00 00"); partition "modem" does not exist (err 2). Cause: Motorola's modem partition is EXT4 (LineageOS guamna fstab.qcom: by-name/modem -> /vendor/firmware_mnt ext4 ro, slotselect). Fix: read-only ext4 reader in guamna_gpu.c (superblock, 32/64-byte group descriptors, extents incl. index nodes, linear dir scan) -> image/a610_zap.mdt + .bNN.
