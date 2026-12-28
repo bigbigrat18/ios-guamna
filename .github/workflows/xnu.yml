@@ -125,8 +125,11 @@ jobs:
               pkgutil --expand-full "$pkg" "$RUNNER_TEMP/kdkx"
               rm -rf "$RUNNER_TEMP/kdkdmg"
             fi
-            found=$(find "$RUNNER_TEMP/kdkx" -maxdepth 8 -type d -name 'KDK_13.5_22G74.kdk' | head -1)
-            [ -n "$found" ] || { echo "::error::no KDK in the pkg"; find "$RUNNER_TEMP/kdkx" -maxdepth 6 -type d | head -40; exit 1; }
+            # the payload is the kit's contents (installed as /Library/Developer/KDKs/KDK_...kdk): find it by them
+            k=$(find "$RUNNER_TEMP/kdkx" -type d -path '*/System/Library/Kernels' | grep -v '/Resources/' | head -1)
+            [ -n "$k" ] || { echo "::error::no KDK in the pkg"; find "$RUNNER_TEMP/kdkx" -maxdepth 4 -type d | grep -v lproj | head -40; exit 1; }
+            found="${k%/System/Library/Kernels}"
+            echo "KDK contents at $found"
             mv "$found" "$KDK"
             rm -rf "$RUNNER_TEMP/kdkx" "$RUNNER_TEMP/KDK.dmg"
           fi
