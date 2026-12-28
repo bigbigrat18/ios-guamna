@@ -1,0 +1,54 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -652,6 +652,43 @@
+ 	return ret;
+ }
+ 
++/*
++ * A surface made around memory its creator has already (IOSurfaceAddress: CoreAnimation wraps
++ * the pixels of every image it is handed, the home screen's icons among them, pixel format 0).
++ * The surface keeps its own wired memory here, so those pixels are copied into it now, while
++ * the creator is the current task. Ignored, every such surface was zeroes: blank icons on the
++ * GPU path. Writes the creator makes to its own memory later are not seen.
++ */
++static uint32_t sweet_surface_wraps_logged;
++
++static void
++sweet_surface_take_client_pixels(SweetSurface *s, OSDictionary *props, IOBufferMemoryDescriptor *mem)
++{
++	OSNumber *addr = OSDynamicCast(OSNumber, props->getObject("IOSurfaceAddress"));
++	if (addr == NULL || addr->unsigned64BitValue() == 0) {
++		return;
++	}
++	uint64_t size = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
++	if (size == 0) {
++		size = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * s->height;
++		for (uint32_t i = 0; i < s->planeCount && i < SWEET_SURFACE_MAX_PLANES; i++) {
++			uint64_t end = (uint64_t)s->planes[i].offset + s->planes[i].size;
++			if (end > size) {
++				size = end;
++			}
++		}
++	}
++	if (size > s->allocSize) {
++		size = s->allocSize;
++	}
++	int err = copyin((user_addr_t)addr->unsigned64BitValue(), mem->getBytesNoCopy(), (vm_size_t)size);
++	if (err != 0 || sweet_surface_wraps_logged < 8) {
++		sweet_surface_wraps_logged++;
++		IOLog("SWEET SURF: %ux%u around client memory: %llu bytes copied in -> %d\n", s->width, s->height,
++		    size, err);
++	}
++}
++
+ IOReturn
+ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ {
+@@ -702,6 +739,7 @@
+ 			ret = kIOReturnNoMemory;
+ 		} else {
+ 			bzero(mem->getBytesNoCopy(), s->allocSize);
++			sweet_surface_take_client_pixels(s, props, mem);
+ 			s->memory = mem;
+ 			s->mapCache = kIOMapDefaultCache;
+ 			if (!sweet_surface_publish(s)) {
