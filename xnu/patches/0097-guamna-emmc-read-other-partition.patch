@@ -1,0 +1,94 @@
+diff --git a/bsd/dev/guamna_emmc.c b/bsd/dev/guamna_emmc.c
+index d77f4cf..09708f6 100644
+--- a/bsd/dev/guamna_emmc.c
++++ b/bsd/dev/guamna_emmc.c
+@@ -1103,6 +1103,89 @@ static const struct cdevsw guamna_emmc_cdevsw = {
+ 	.d_type       = D_DISK,
+ };
+ 
++/*
++ * Read-only access to another GPT partition (the GPU driver reads the zap
++ * shader off "modem_b"). Never writes; never touches se.first / se.nsect.
++ */
++int guamna_emmc_part_read(const char *name, uint64_t off, void *out, uint32_t len);
++int
++guamna_emmc_part_read(const char *name, uint64_t off, void *out, uint32_t len)
++{
++	static char cached[40];
++	static uint64_t cfirst, cn;
++	const uint8_t *b = (const uint8_t *)(se.dma + DMA_BOUNCE);
++	int error = 0;
++
++	if (!se.ready || name == NULL || strlen(name) >= sizeof(cached)) {
++		return ENXIO;
++	}
++	lck_mtx_lock(&guamna_emmc_lock);
++	if (strcmp(cached, name) != 0) {
++		uint64_t entry_lba;
++		uint32_t nent, esz;
++		cached[0] = 0;
++		error = emmc_read(1, 1);
++		if (!error && memcmp(b, "EFI PART", 8) != 0) {
++			error = ENXIO;
++		}
++		if (!error) {
++			memcpy(&entry_lba, b + 72, 8);
++			memcpy(&nent, b + 80, 4);
++			memcpy(&esz, b + 84, 4);
++			if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE) {
++				error = ENXIO;
++			}
++		}
++		if (!error) {
++			error = emmc_read(entry_lba, (nent * esz + EMMC_SECT - 1) / EMMC_SECT);
++		}
++		if (!error) {
++			error = ENOENT;
++			for (uint32_t i = 0; i < nent; i++) {
++				const uint8_t *e = b + i * esz;
++				char pn[37];
++				unsigned c;
++				for (c = 0; c < 36; c++) {
++					uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++					if (ch == 0 || ch > 0x7f) {
++						break;
++					}
++					pn[c] = (char)ch;
++				}
++				pn[c] = 0;
++				if (strcmp(pn, name) == 0) {
++					uint64_t first, last;
++					memcpy(&first, e + 32, 8);
++					memcpy(&last, e + 40, 8);
++					if (last >= first && last < se.card_sectors) {
++						cfirst = first;
++						cn = last - first + 1;
++						strlcpy(cached, name, sizeof(cached));
++						error = 0;
++					}
++					break;
++				}
++			}
++		}
++	}
++	if (!error && (off + len < off || (off + len + EMMC_SECT - 1) / EMMC_SECT > cn)) {
++		error = EINVAL;
++	}
++	for (uint32_t done = 0; !error && done < len;) {
++		uint64_t pos = off + done;
++		uint32_t skip = (uint32_t)(pos % EMMC_SECT);
++		uint32_t want = MIN(len - done, BOUNCE_SIZE - skip);
++		uint32_t blocks = (skip + want + EMMC_SECT - 1) / EMMC_SECT;
++		error = emmc_read(cfirst + pos / EMMC_SECT, blocks);
++		if (!error) {
++			memcpy((uint8_t *)out + done, b + skip, want);
++			done += want;
++		}
++	}
++	lck_mtx_unlock(&guamna_emmc_lock);
++	return error;
++}
++
+ static void guamna_log_start(void);
+ 
+ static int

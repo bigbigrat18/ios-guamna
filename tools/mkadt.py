@@ -54,6 +54,44 @@ BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
 D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ipsw-x/d22ap.adt')
 
 
+def stock_zap_mem(path):
+    """(phys, size) of the GPU zap shader's reserved memory in the stock DTB(s), or None."""
+    if not path or not os.path.exists(path):
+        print('zap-mem: no stock DTB')
+        return None
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('fdt_survey', os.path.join(os.path.dirname(__file__), 'fdt-survey.py'))
+    fs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fs)
+    blob = open(path, 'rb').read()
+    off = 0
+    while off + 8 <= len(blob):
+        if struct.unpack_from('>I', blob, off)[0] != 0xd00dfeed:
+            break
+        size = struct.unpack_from('>I', blob, off + 4)[0]
+        root = fs.parse(blob[off:off + size])
+        off += size
+        nodes = list(root.walk())
+        by_ph = {n.u32('phandle'): n for n in nodes if n.u32('phandle') is not None}
+        resv = [n for n in nodes if n.parent is not None and n.parent.name == 'reserved-memory']
+        for n in resv:
+            print('zap-mem: reserved', n.name, n.cells('reg'))
+        cand = []
+        for n in nodes:
+            if 'zap' in n.name and n.u32('memory-region') in by_ph:
+                cand.append(by_ph[n.u32('memory-region')])
+        cand += [n for n in resv if 'gpu' in n.name]
+        for n in cand:
+            c = n.cells('reg')
+            ac, sc = fs.addr_cells(n.parent), fs.size_cells(n.parent)
+            if len(c) >= ac + sc:
+                r = (fs.join(c[:ac]), fs.join(c[ac:ac + sc]))
+                print('zap-mem: using %s %#x+%#x' % (n.path, r[0], r[1]))
+                return r
+    print('zap-mem: none found')
+    return None
+
+
 def d22ap_product(path=D22AP_ADT):
     """/product properties of the real D22AP tree, without the syscfg
     placeholders iBoot would fill in (flag bit set) and the node bookkeeping."""
@@ -416,10 +454,14 @@ def build_guamna(seed=None):
         hw.append(node('guamna-touch', [ph(), ('compatible', cstr('himax,hx83102d')),
                                         ('firmware', open(touch_fw, 'rb').read())]))
     # Adreno 610 SQE microcode (bsd/dev/guamna_gpu.c loads it). Same rule as above.
+    # zap-mem: the zap shader's reserved memory, from the stock boot.img DTB.
     gpu_sqe = os.environ.get('GUAMNA_GPU_SQE')
     if gpu_sqe:
-        hw.append(node('guamna-gpu', [ph(), ('compatible', cstr('qcom,adreno-610.0')),
-                                      ('sqe', open(gpu_sqe, 'rb').read())]))
+        props = [ph(), ('compatible', cstr('qcom,adreno-610.0')), ('sqe', open(gpu_sqe, 'rb').read())]
+        zap = stock_zap_mem(os.environ.get('DTB'))
+        if zap:
+            props.append(('zap-mem', struct.pack('<QQ', *zap)))
+        hw.append(node('guamna-gpu', props))
     if None not in (g['spmi_core'], g['spmi_obsrvr'], g['spmi_cnfg']):
         hw.append(node('guamna-spmi', [ph(), ('compatible', cstr('qcom,spmi-pmic-arb')),
                                        ('reg', reg(g['spmi_core']) + reg(g['spmi_obsrvr']) +
