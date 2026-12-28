@@ -1,6 +1,7 @@
 /*
  * From HakiOS (oosexgang/hakios-xnu-kernel af2c289, userland/userland/src/gl_test.c, MIT, see
- * gpu/mesa/LICENSE.hakios), unchanged.
+ * gpu/mesa/LICENSE.hakios). Changed for guamna: a desktop GL compatibility context (stock Mesa 25.0.7
+ * OSMesa refuses OSMESA_ES_PROFILE), so no ES "precision" statements; says which step failed.
  *
  * gl_test: one triangle through the OpenGL ES library of the image (lib/libOSMesa.8.dylib: Mesa,
  * with its Adreno driver when the kernel has kept the GPU on -- boot-arg adreno_keep=1 -- and its
@@ -69,6 +70,7 @@ extern void glReadPixels(int x, int y, int width, int height, unsigned format, u
 #define OSMESA_PROFILE                  0x33
 #define OSMESA_CONTEXT_MAJOR_VERSION    0x36
 #define OSMESA_ES_PROFILE               0x38
+#define OSMESA_COMPAT_PROFILE           0x35
 #define GL_TRIANGLES                    0x0004
 #define GL_TRIANGLE_STRIP               0x0005
 #define GL_ONE                          1
@@ -199,7 +201,7 @@ fill(int width, int height)
 	    "attribute vec2 where; varying vec2 at;\n"
 	    "void main() { gl_Position = vec4(where, 0.0, 1.0); at = where * 0.5 + 0.5; }\n"));
 	glAttachShader(program, shader(GL_FRAGMENT_SHADER,
-	    "precision mediump float; varying vec2 at; uniform sampler2D picture; uniform int textured; uniform vec4 colour;\n"
+	    "varying vec2 at; uniform sampler2D picture; uniform int textured; uniform vec4 colour;\n"
 	    "void main() { gl_FragColor = textured != 0 ? texture2D(picture, at) * colour : colour; }\n"));
 	glBindAttribLocation(program, 0, "where");
 	glLinkProgram(program);
@@ -251,8 +253,7 @@ fill(int width, int height)
 int
 main(int argc, char **argv)
 {
-	static const int attributes[] = { OSMESA_FORMAT, OSMESA_RGBA, OSMESA_PROFILE, OSMESA_ES_PROFILE,
-		                          OSMESA_CONTEXT_MAJOR_VERSION, 2, 0 };
+	static const int attributes[] = { OSMESA_FORMAT, OSMESA_RGBA, OSMESA_PROFILE, OSMESA_COMPAT_PROFILE, 0 };
 	static const float corners[] = {
 		/* where, and what colour */
 		-0.8f, -0.6f, 1, 0, 0,
@@ -271,8 +272,12 @@ main(int argc, char **argv)
 	int good = 0;
 
 	context = OSMesaCreateContextAttribs(attributes, NULL);
-	if (context == NULL || !OSMesaMakeCurrent(context, window, GL_UNSIGNED_BYTE, 16, 16)) {
-		printf("gl_test: no OpenGL ES context\n");
+	if (context == NULL) {
+		printf("gl_test: no OpenGL context (OSMesaCreateContextAttribs)\n");
+		return 1;
+	}
+	if (!OSMesaMakeCurrent(context, window, GL_UNSIGNED_BYTE, 16, 16)) {
+		printf("gl_test: OSMesaMakeCurrent failed\n");
 		return 1;
 	}
 	printf("gl_test: %s; %s; %s\n", (const char *)glGetString(GL_VENDOR), (const char *)glGetString(GL_RENDERER),
@@ -300,7 +305,7 @@ main(int argc, char **argv)
 	    "attribute vec2 where; attribute vec3 colour; varying vec3 c;\n"
 	    "void main() { gl_Position = vec4(where, 0.0, 1.0); c = colour; }\n"));
 	glAttachShader(program, shader(GL_FRAGMENT_SHADER,
-	    "precision mediump float; varying vec3 c;\n"
+	    "varying vec3 c;\n"
 	    "void main() { gl_FragColor = vec4(c, 1.0); }\n"));
 	glBindAttribLocation(program, 0, "where");
 	glBindAttribLocation(program, 1, "colour");

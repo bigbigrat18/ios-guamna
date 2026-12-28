@@ -14,8 +14,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-extern char **environ;
-
 static void
 victim(char *out, size_t room)
 {
@@ -62,21 +60,32 @@ main(int argc, char **argv)
 	if (service != 0) {
 		IOObjectRelease(service);
 		posix_spawn_file_actions_t fa;
-		pid_t pid;
-		int status = 0;
 		char *const args[] = { "/guamna/bin/gl_test", "3", "256", "256", NULL };
+		/* first the GPU (Mesa freedreno through HakiosGPU), then Mesa's software driver to compare */
+		static char *const gpu_env[] = { "MESA_DEBUG=1", NULL };
+		static char *const sw_env[] = { "MESA_DEBUG=1", "OSMESA_SOFTWARE=1", NULL };
+		char *const *envs[] = { gpu_env, sw_env };
+		const char *names[] = { "GPU", "software" };
 
 		posix_spawn_file_actions_init(&fa);
 		if (console >= 0) {
 			posix_spawn_file_actions_adddup2(&fa, console, 1);
 			posix_spawn_file_actions_adddup2(&fa, console, 2);
 		}
-		int error = posix_spawn(&pid, args[0], &fa, NULL, args, environ);
-		if (error == 0) {
-			waitpid(pid, &status, 0);
-		}
-		if (console >= 0) {
-			dprintf(console, "GUAMNA RUN: gl_test %s, status %#x\n", error ? strerror(error) : "ran", status);
+		for (int i = 0; i < 2; i++) {
+			pid_t pid;
+			int status = 0;
+			if (console >= 0) {
+				dprintf(console, "GUAMNA RUN: gl_test, %s\n", names[i]);
+			}
+			int error = posix_spawn(&pid, args[0], &fa, NULL, args, envs[i]);
+			if (error == 0) {
+				waitpid(pid, &status, 0);
+			}
+			if (console >= 0) {
+				dprintf(console, "GUAMNA RUN: gl_test (%s) %s, status %#x\n", names[i], error ? strerror(error) : "ran",
+				    status);
+			}
 		}
 	}
 	if (console >= 0) {
