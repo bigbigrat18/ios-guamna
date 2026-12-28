@@ -5,7 +5,7 @@ the phone as "pas_init_image ret 1 ans 0x82"), as Linux's __scm_smc_do_quirk doe
 x0 = 1, the same x1..x5 and the session TrustZone left in x6, until x0 != 1.
 Source fix: xnu/patches/0096 (scm_once / scm3).
 
-Each `smc #0` becomes `b cave`; the caves are written over _fat_find (0xfffffff0074933b0), dead
+Each `smc #0` becomes `b cave` (arguments saved on the stack across resumes); the caves are written over _fat_find (0xfffffff0074933b0), dead
 code since the modem partition is ext4 (e4_mount wins, the FAT reader is never called). Only
 x9-x13 are used, which the inline asm already declares clobbered (x8-x17).
 
@@ -35,17 +35,25 @@ def bne(at, to):
 
 
 def cave(c, site):
-    w = [mov(9, 1), mov(10, 2), mov(11, 3), mov(12, 4), mov(13, 5),
-         SMC,                       # c+20: loop
-         0xf100041f,                # cmp x0, #1
+    # The arguments are kept on the stack: SMCCC 1.0 lets TrustZone clobber x4-x17 (v1 of this
+    # patch kept them in x9-x13 and pas_mem_setup came back with junk, 0xffcfffba, on boot 6).
+    w = [0xd100c3ff,                # sub  sp, sp, #48
+         0xa9000be1,                # stp  x1, x2, [sp]
+         0xa90113e3,                # stp  x3, x4, [sp, #16]
+         0xf90013e5,                # str  x5, [sp, #32]
+         SMC,                       # 4: loop
+         0xf100041f,                # cmp  x0, #1
          None,                      # b.ne out
-         mov(1, 9), mov(2, 10), mov(3, 11), mov(4, 12), mov(5, 13),
-         0xd2800007,                # mov x7, #0  (x0 stays 1, x6 = session)
+         0xa9400be1,                # ldp  x1, x2, [sp]
+         0xa94113e3,                # ldp  x3, x4, [sp, #16]
+         0xf94013e5,                # ldr  x5, [sp, #32]
+         0xd2800007,                # mov  x7, #0  (x0 stays 1, x6 = session)
          None,                      # b loop
-         None]                      # out: b site+4
-    w[7] = bne(c + 28, c + 60)
-    w[14] = b(c + 56, c + 20)
-    w[15] = b(c + 60, site + 4)
+         0x9100c3ff,                # 12: out: add sp, sp, #48
+         None]                      # b site+4
+    w[6] = bne(c + 24, c + 48)
+    w[11] = b(c + 44, c + 16)
+    w[13] = b(c + 52, site + 4)
     return w
 
 

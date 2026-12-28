@@ -1,6 +1,8 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
 
+**GPU boot 6 (~14:07 UTC, shim run 52310728473, binary patch v1):** pas_init_image PASSED (TrustZone accepted the zap metadata/signature). Stopped at "pas_mem_setup ret 4291821498 (0xffcfffba) ans 0". Likely cause: patch v1 kept the SMC args in x9-x13 across resumes, but SMCCC 1.0 lets TZ clobber x4-x17 -> resumed with junk args. Patch v2 keeps them on the stack. (The source scm_once reloads args from C variables each iteration, so it is not affected.) If mem_setup still fails with v2, it is a real TZ refusal: check zap span vs the 0x2000 region and the 0x53e15000 choice (picked by name "gpu_region", not by the zap-shader phandle).
+
 **FAST PATH when macOS runners are queued (2026-12-28):** binary-patch the last good kernel and build only the boot image on ubuntu (~90 s, no macOS runner): `gh workflow run shim.yml --ref gpu-time -f payload=kernel -f cmdline="..." -f kernel_patch=tools/<script>.py` (shim takes the newest successful xnu.yml kernel; scripts pin its sha256). tools/patch-kernel-scm-resume.py = boot 5 fix (SMC resume loop in caves over dead _fat_find) on the run-52301082118 kernel -> shim run 52310728473.
 
 **GPU boot 5 (~13:41 UTC, run 52301082118):** ext4 reader WORKS (a610_zap.mdt found on modem_b and parsed), SMMU BYP. Stopped at "pas_init_image ret 1 ans 0x82": x0=1 is QCOM_SCM_INTERRUPTED (TrustZone preempted the signature check), not a refusal; our SMC wrapper did not resume. Fix: resume loop (x0=1, session in x6, as Linux __scm_smc_do_quirk / HakiOS scm.h) + busy (-12) retry 20x30 ms.
