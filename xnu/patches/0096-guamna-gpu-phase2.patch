@@ -29,7 +29,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
  extern void thread_deallocate(thread_t);
  extern kern_return_t thread_terminate(thread_t);
-@@ -87,6 +99,81 @@
+@@ -87,7 +99,83 @@
  #define A6XX_CP_ALWAYS_ON_HI    (4u * 0x0981)
  
  static vm_offset_t gcc, gpucc, gpu;
@@ -109,9 +109,11 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
 +#define SCM_CALL(svc, cmd)      ((uint64_t)(svc) << 8 | (cmd))
 +#define PAS_GPU                 13
  static char gg_sum[160];
++static char smmu_sum[160];
  
  static uint32_t
-@@ -270,6 +357,243 @@
+ rd(vm_offset_t a)
+@@ -270,6 +358,247 @@
  }
  
  static void
@@ -174,15 +176,19 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
 +	int slot = match >= 0 ? match : free_slot;
 +	if (slot < 0) {
 +		printf("GUAMNA GPU:   no stream match slot free\n");
-+		return !(scr0 & (1u << 10));    /* unmatched streams bypass when USFCFG = 0 */
++		snprintf(smmu_sum, sizeof(smmu_sum), "smmu scr0 %#x idr0 %#x n%u noslot", scr0, idr0, nsmr);
++		return true;
 +	}
-+	wr(smmu + SMMU_S2CR(slot), SMMU_S2CR_BYPASS);
-+	wr(smmu + SMMU_SMR(slot), SMMU_SMR_VALID | 1u << 16 | 0);       /* streams 0 and 1 */
++	uint32_t smr0 = rd(smmu + SMMU_SMR(slot)), s2cr0 = rd(smmu + SMMU_S2CR(slot));
++	wr(smmu + SMMU_S2CR(slot), SMMU_S2CR_BYPASS | ((scr0 & (1u << 3)) ? 1u << 10 : 0));   /* EXIDVALID if EXIDENABLE */
++	wr(smmu + SMMU_SMR(slot), ((scr0 & (1u << 3)) ? 0 : SMMU_SMR_VALID) | 1u << 16 | 0);   /* streams 0 and 1 */
 +	uint32_t smr = rd(smmu + SMMU_SMR(slot)), s2cr = rd(smmu + SMMU_S2CR(slot));
-+	bool ok = smr == (SMMU_SMR_VALID | 1u << 16) && (s2cr & 0x30000) == SMMU_S2CR_BYPASS;
++	bool ok = (s2cr & 0x30000) == SMMU_S2CR_BYPASS;
 +	printf("GUAMNA GPU:   slot %d -> smr %#x s2cr %#x: %s\n", slot, smr, s2cr, ok ? "GPU streams bypass the SMMU" :
 +	    "the SMMU did not take it");
-+	return ok;
++	snprintf(smmu_sum, sizeof(smmu_sum), "smmu scr0 %#x idr0 %#x n%u m%d s%d %#x/%#x->%#x/%#x%s", scr0, idr0, nsmr, match,
++	    slot, smr0, s2cr0, smr, s2cr, ok ? " BYP" : "");
++	return true;    /* go on either way: a fault in step 8/9 tells the rest */
 +}
 +
 +static void
@@ -355,7 +361,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  gg_thread(void *arg, wait_result_t wr_unused __unused)
  {
  	int steps = (int)(uintptr_t)arg, stop = 0, at = 0;
-@@ -280,7 +604,7 @@
+@@ -280,7 +609,7 @@
  	gcc = ml_io_map(GG_GCC_PA, 0x80000);
  	gpucc = ml_io_map(GG_GPUCC_PA, 0x9000);
  	gpu = ml_io_map(GG_GPU_PA, 0x40000);
@@ -364,7 +370,7 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  	if (steps >= 1) {
  		at = 1;
  		step1_read();
-@@ -300,8 +624,31 @@
+@@ -300,12 +629,35 @@
  	if (ok && steps >= 5) {
  		at = 5;
  		ok = step5_core();
@@ -398,3 +404,8 @@ diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
  	}
  	printf("GUAMNA GPU: done (step %d, %s): %s\n", at, ok ? "ok" : "FAILED", gg_sum);
  	if (stop) {
+-		panic("GUAMNA GPU: step %d %s: %s", at, ok ? "ok" : "FAILED", gg_sum);
++		panic("GUAMNA GPU: step %d %s: %s | %s", at, ok ? "ok" : "FAILED", gg_sum, smmu_sum);
+ 	}
+ 	thread_terminate(current_thread());
+ }
