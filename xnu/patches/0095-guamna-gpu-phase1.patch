@@ -30,10 +30,10 @@ diff --git a/bsd/dev/guamna_emmc.c b/bsd/dev/guamna_emmc.c
  
 diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
 new file mode 100644
-index 0000000..716e787
+index 0000000..37cda93
 --- /dev/null
 +++ b/bsd/dev/guamna_gpu.c
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,333 @@
 +/*
 + * GUAMNA GPU, phase 1: wake the Adreno 610 and hear it tick.
 + *
@@ -240,7 +240,8 @@ index 0000000..716e787
 +	bool ok = branch_on(gcc, "gcc gpu_cfg_ahb", GCC_GPU_CFG_AHB_CBCR, true);
 +	(void)branch_on(gcc, "gcc bimc_gpu_axi", GCC_BIMC_GPU_AXI_CBCR, false);
 +	(void)branch_on(gcc, "gcc gpu_memnoc_gfx", GCC_GPU_MEMNOC_GFX_CBCR, false);
-+	ok &= branch_on(gcc, "gcc gpu_snoc_dvm_gfx", GCC_GPU_SNOC_DVM_CBCR, true);
++	/* snoc_dvm_gfx (like the GPU bus clocks) only reports "on" once CX is powered (step 3) */
++	(void)branch_on(gcc, "gcc gpu_snoc_dvm_gfx", GCC_GPU_SNOC_DVM_CBCR, false);
 +	return ok;
 +}
 +
@@ -259,6 +260,9 @@ index 0000000..716e787
 +	(void)branch_on(gpucc, "gpucc cx_gmu", GPUCC_CX_GMU_CBCR, true);
 +	(void)branch_on(gpucc, "gpucc cx_snoc_dvm", GPUCC_CX_SNOC_DVM_CBCR, true);
 +	(void)branch_on(gpucc, "gpucc smmu_vote", GPUCC_SMMU_VOTE_CBCR, false);
++	show("gcc", gcc, "gpu_snoc_dvm_gfx (after CX)", GCC_GPU_SNOC_DVM_CBCR);
++	show("gcc", gcc, "gpu_memnoc_gfx (after CX)", GCC_GPU_MEMNOC_GFX_CBCR);
++	show("gcc", gcc, "bimc_gpu_axi (after CX)", GCC_BIMC_GPU_AXI_CBCR);
 +	return true;
 +}
 +
