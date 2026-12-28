@@ -21,7 +21,35 @@
  			continue;
  		}
  		int err = hx_write1(0x11, 0x00);                        /* AHB burst read off */
-@@ -937,6 +946,12 @@
+@@ -897,11 +906,25 @@
+ 			printf("GUAMNA TOUCH: raw %s %s\n", good ? "ok" : "BAD", h);
+ 		}
+ 		if (!good) {
++			/*
++			 * Read between reports while a finger is down, the controller mostly answers all
++			 * zeroes: no report, not an error. The fingers stay down until a report says
++			 * otherwise or none has had points for 120 ms (skipped before the lift check,
++			 * a lifted finger stayed down for good and these frames were counted forever).
++			 */
+ 			bad++;
+-			if ((bad % 200) == 1) {
++			if (bad <= 3 || (bad % 100000) == 0) {
+ 				printf("GUAMNA TOUCH: %u bad frames (sum %#x zeros %u)\n", bad, csum & 0xffu, zeros);
+ 			}
+-			gt_sleep(5);
++			if (active && mach_absolute_time() - last_points >= lift_after) {
++				for (int i = 0; i < HX_MAX_PT; i++) {
++					if (active & (1u << i)) {
++						gt_report(i, false, x[i], y[i]);
++					}
++				}
++				active = 0;
++			}
++			gt_sleep(active ? 4 : 2);
+ 			continue;
+ 		}
+ 		uint32_t mask = 0;
+@@ -937,6 +960,12 @@
  			logged++;
  			printf("GUAMNA TOUCH: event cnt %#x mask %#x p0 %d,%d\n", buf[HX_PT_CNT], mask, nx[0], ny[0]);
  		}
@@ -34,7 +62,7 @@
  		if (nohid) {
  			mask = 0;               /* log only: nothing reaches iOS */
  		}
-@@ -953,7 +968,7 @@
+@@ -953,7 +982,7 @@
  			}
  		}
  		active = mask;
