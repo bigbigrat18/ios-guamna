@@ -1,0 +1,246 @@
+diff -ruN a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
+--- a/bsd/dev/guamna_gpu.c	2026-12-28 16:46:19.884620554 +0000
++++ b/bsd/dev/guamna_gpu.c	2026-12-28 16:46:19.885952076 +0000
+@@ -99,6 +99,7 @@
+ #define A6XX_CP_ALWAYS_ON_HI    (4u * 0x0981)
+ 
+ static vm_offset_t gcc, gpucc, gpu;
++static uint32_t gg_core_hz = 19200000;     /* the 3D core clock (gfx3d_clk_src) */
+ static vm_offset_t smmu;
+ static uint32_t smmu_cb = ~0u;           /* step 7's context bank (phase 3 translates through it) */
+ static vm_offset_t smmu_cbase, smmu_gr1; /* its registers; the SMMU's second global page (CBAR, CBA2R) */
+@@ -1508,8 +1509,8 @@
+ 	case 0x03:                              /* CHIP_ID */
+ 		*value = 0x06010000;
+ 		return true;
+-	case 0x04:                              /* MAX_FREQ: the core still runs at XO */
+-		*value = 19200000;
++	case 0x04:                              /* MAX_FREQ: what gg_clock_up() set (XO if nothing) */
++		*value = gg_core_hz;
+ 		return true;
+ 	case 0x05:                              /* TIMESTAMP */
+ 		*value = mach_absolute_time();
+@@ -1781,18 +1782,6 @@
+ 	printf("%s\n", line);
+ }
+ 
+-void
+-MiniIOMobileFramebufferShow(const uint8_t *pixels __unused, uint32_t width __unused, uint32_t height __unused,
+-    uint32_t rowBytes __unused)
+-{
+-}
+-
+-void
+-MiniIOMobileFramebufferPanel(uint32_t *width, uint32_t *height)
+-{
+-	*width = 720;
+-	*height = 1600;
+-}
+ 
+ /*
+  * Step 11: our page tables in step 7's context bank. The ring, microcode and scratch are mapped
+@@ -2073,6 +2062,70 @@
+ 	strlcpy(path, run, room);
+ }
+ 
++/*
++ * The 3D core off XO, onto GPU_CC PLL1 (gpucc-sm6115.c: "640MHz configuration", L 0x21 + alpha
++ * 0x55_55555555, VCO range 2) through gfx3d_clk_src (PLL1 out_aux = source 3, divider 2): 320 MHz,
++ * the lowest step of Linux's table, the one the GX rail's boot voltage is good for (faster steps
++ * need a higher voltage vote first). Boot-arg guamnagpumhz: 320 (default) or 0 = stay at XO.
++ * If the PLL does not lock the core stays at XO.
++ */
++#define PLL_OUTCTRL     (1u << 0)
++#define PLL_BYPASSNL    (1u << 1)
++#define PLL_RESET_N     (1u << 2)
++#define PLL_LOCK_DET    (1u << 31)
++
++static void
++gg_clock_up(void)
++{
++	uint32_t mhz = 320;
++	vm_offset_t pll = gpucc + GPUCC_PLL1_MODE;
++
++	PE_parse_boot_argn("guamnagpumhz", &mhz, sizeof(mhz));
++	if (mhz == 0) {
++		printf("GUAMNA GPU: clock: staying at XO (guamnagpumhz=0)\n");
++		return;
++	}
++	uint32_t mode = rd(pll);
++	printf("GUAMNA GPU: clock: pll1 mode %#x l %#x user %#x before\n", mode, rd(pll + 0x04), rd(pll + 0x10));
++	/* nothing runs on PLL1 yet (gfx3d is on XO): always set it up from scratch */
++	(void)mode;
++	{
++		wr(pll, 0);                                     /* off, in reset, while configured */
++		wr(pll + 0x04, 0x21);                           /* L */
++		wr(pll + 0x08, 0x55555555);                     /* ALPHA */
++		wr(pll + 0x0c, 0x55);                           /* ALPHA_U */
++		wr(pll + 0x18, 0x4001055b);                     /* CONFIG_CTL */
++		uint32_t mask = 1u | 2u | (3u << 20) | (1u << 24) | (7u << 15);
++		wr(pll + 0x10, (rd(pll + 0x10) & ~mask) | 1u | 2u | (2u << 20) | (1u << 24));  /* main+aux out, vco 2, alpha */
++		__builtin_arm_dsb(0xf);
++		wr(pll, PLL_BYPASSNL);
++		__builtin_arm_dsb(0xf);
++		delay(10);
++		wr(pll, PLL_BYPASSNL | PLL_RESET_N);
++		if (!wait_bits(pll, PLL_LOCK_DET, PLL_LOCK_DET, 5)) {
++			printf("GUAMNA GPU: clock: PLL1 DID NOT LOCK (mode %#x): staying at XO\n", rd(pll));
++			wr(pll, 0);
++			return;
++		}
++		wr(pll, PLL_BYPASSNL | PLL_RESET_N | PLL_OUTCTRL);
++		__builtin_arm_dsb(0xf);
++	}
++	/* gfx3d_clk_src: source 3 (PLL1 out_aux), divider field 2 * 2 - 1 */
++	wr(gpucc + GPUCC_GFX3D_RCGR + 4, (3u << 8) | 3u);
++	wr(gpucc + GPUCC_GFX3D_RCGR, rd(gpucc + GPUCC_GFX3D_RCGR) | RCG_UPDATE);
++	bool ok = wait_bits(gpucc + GPUCC_GFX3D_RCGR, RCG_UPDATE, 0, 10);
++	uint32_t cmd = rd(gpucc + GPUCC_GFX3D_RCGR);
++	if (!ok || (cmd & RCG_ROOT_OFF)) {
++		printf("GUAMNA GPU: clock: gfx3d switch FAILED (cmd %#x cfg %#x): back to XO\n", cmd,
++		    rd(gpucc + GPUCC_GFX3D_RCGR + 4));
++		rcg_to_xo("gfx3d_clk_src", GPUCC_GFX3D_RCGR);
++		return;
++	}
++	gg_core_hz = 320000000;
++	printf("GUAMNA GPU: clock: 3D core at 320 MHz (pll1 mode %#x, gfx3d cmd %#x cfg %#x, gx_gfx3d %#x)\n", rd(pll), cmd,
++	    rd(gpucc + GPUCC_GFX3D_RCGR + 4), rd(gpucc + GPUCC_GX_GFX3D_CBCR));
++}
++
+ static void
+ gg_thread(void *arg, wait_result_t wr_unused __unused)
+ {
+@@ -2144,6 +2197,7 @@
+ 		panic("GUAMNA GPU: step %d %s: %s | %s", at, ok ? "ok" : "FAILED", gg_sum, smmu_sum);
+ 	}
+ 	if (ok && steps >= 12) {
++		gg_clock_up();
+ 		printf("GUAMNA GPU: the GPU is kept on: HakiosGPU for programs\n");
+ 		HakiosGPUStart();
+ 	}
+diff -ruN a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-28 16:46:19.887356842 +0000
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-28 16:46:19.888685393 +0000
+@@ -126,6 +126,11 @@
+ 	bool          fDirty;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
++	uint8_t      *fOverlay;       /* a picture shown over iOS's frames for a while (MiniIOMobileFramebufferShow) */
++	uint32_t      fOverlayW, fOverlayH;
++	vm_size_t     fOverlaySize;
++	uint64_t      fOverlayUntil;  /* mach_absolute_time: then iOS's frame comes back */
++	void          drawOverlay(void);
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -137,6 +142,8 @@
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
++static AppleCLCD *gSweetCLCD;   /* the panel, for MiniIOMobileFramebufferShow() */
++
+ class IOMobileFramebufferUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
+ 
+@@ -251,11 +258,34 @@
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	registerService();
++	gSweetCLCD = this;
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	return true;
+ }
+ 
++/* Under fLock: the overlay, scaled up by a whole number (at most 4) to fit, in the middle of the panel. */
++void
++AppleCLCD::drawOverlay(void)
++{
++	uint32_t k = 4, w = fOverlayW, h = fOverlayH;
++
++	while (k > 1 && (w * k > fWidth || h * k > fHeight)) {
++		k--;
++	}
++	if (w * k > fWidth || h * k > fHeight) {
++		return;
++	}
++	uint32_t x0 = (fWidth - w * k) / 2, y0 = (fHeight - h * k) / 2;
++	for (uint32_t y = 0; y < h * k; y++) {
++		const uint32_t *src = (const uint32_t *)(fOverlay + (uint64_t)(y / k) * w * 4);
++		uint32_t *dst = (uint32_t *)(fPixels + (uint64_t)(y0 + y) * fRowBytes) + x0;
++		for (uint32_t x = 0; x < w * k; x++) {
++			dst[x] = src[x / k];
++		}
++	}
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -306,9 +336,66 @@
+ 		fb->present(rec);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
++	IOLockLock(fb->fLock);
++	if (fb->fOverlay != NULL) {
++		if (now >= fb->fOverlayUntil) {
++			IOFreeData(fb->fOverlay, fb->fOverlaySize);
++			fb->fOverlay = NULL;
++			fb->fDirty = true;      /* iOS's latest frame again, everywhere */
++		} else {
++			fb->drawOverlay();
++		}
++	}
++	IOLockUnlock(fb->fLock);
+ 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++/*
++ * For the GPU service (HakiosGPU.cpp, request 0x7f "show", root only): a picture of BGRA pixels in the
++ * middle of the panel, over iOS's frames, until a second after the last call.
++ */
++extern "C" void
++MiniIOMobileFramebufferShow(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t rowBytes)
++{
++	AppleCLCD *fb = gSweetCLCD;
++	uint64_t second;
++
++	if (fb == NULL || width == 0 || height == 0 || width > fb->fWidth || height > fb->fHeight || rowBytes < width * 4) {
++		return;
++	}
++	vm_size_t size = (vm_size_t)width * height * 4;
++	uint8_t *copy = (uint8_t *)IOMallocData(size);
++	if (copy == NULL) {
++		return;
++	}
++	for (uint32_t y = 0; y < height; y++) {
++		memcpy(copy + (uint64_t)y * width * 4, pixels + (uint64_t)y * rowBytes, (size_t)width * 4);
++	}
++	nanoseconds_to_absolutetime(1000000000ULL, &second);
++	IOLockLock(fb->fLock);
++	uint8_t *old = fb->fOverlay;
++	vm_size_t oldSize = fb->fOverlaySize;
++	fb->fOverlay = copy;
++	fb->fOverlayW = width;
++	fb->fOverlayH = height;
++	fb->fOverlaySize = size;
++	fb->fOverlayUntil = mach_absolute_time() + second;
++	fb->drawOverlay();
++	IOLockUnlock(fb->fLock);
++	if (old != NULL) {
++		IOFreeData(old, oldSize);
++	}
++}
++
++extern "C" void
++MiniIOMobileFramebufferPanel(uint32_t *width, uint32_t *height)
++{
++	*width = gSweetCLCD != NULL ? gSweetCLCD->fWidth : 0;
++	*height = gSweetCLCD != NULL ? gSweetCLCD->fHeight : 0;
++}
++#endif
++
+ void
+ AppleCLCD::addClient(IOMobileFramebufferUserClient *client)
+ {

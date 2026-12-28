@@ -60,12 +60,12 @@ main(int argc, char **argv)
 	if (service != 0) {
 		IOObjectRelease(service);
 		posix_spawn_file_actions_t fa;
-		char *const args[] = { "/guamna/bin/gl_test", "3", "256", "256", NULL };
-		/* first the GPU (Mesa freedreno through HakiosGPU), then Mesa's software driver to compare */
-		static char *const gpu_env[] = { "MESA_DEBUG=1", NULL };
-		static char *const sw_env[] = { "MESA_DEBUG=1", "OSMESA_SOFTWARE=1", NULL };
-		char *const *envs[] = { gpu_env, sw_env };
-		const char *names[] = { "GPU", "software" };
+		/* the triangle on the panel for 8 s, then how long the GPU takes over frames of the panel's size */
+		static char *const draw[] = { "/guamna/bin/gl_test", "8", "256", "256", NULL };
+		static char *const fill[] = { "/guamna/bin/gl_test", "fill", "720", "1600", NULL };
+		static char *const env[] = { "MESA_DEBUG=1", NULL };
+		char *const *argvs[] = { draw, fill };
+		const char *names[] = { "triangle", "fill 720x1600" };
 
 		posix_spawn_file_actions_init(&fa);
 		if (console >= 0) {
@@ -78,7 +78,7 @@ main(int argc, char **argv)
 			if (console >= 0) {
 				dprintf(console, "GUAMNA RUN: gl_test, %s\n", names[i]);
 			}
-			int error = posix_spawn(&pid, args[0], &fa, NULL, args, envs[i]);
+			int error = posix_spawn(&pid, argvs[i][0], &fa, NULL, argvs[i], env);
 			if (error == 0) {
 				waitpid(pid, &status, 0);
 			}
