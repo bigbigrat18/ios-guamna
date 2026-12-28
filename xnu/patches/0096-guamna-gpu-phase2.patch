@@ -1,0 +1,400 @@
+diff --git a/bsd/dev/guamna_gpu.c b/bsd/dev/guamna_gpu.c
+--- a/bsd/dev/guamna_gpu.c
++++ b/bsd/dev/guamna_gpu.c
+@@ -13,6 +13,13 @@
+  *   4  writes  the GX power domain on (BCR reset, IO clamp off, GDSC 0x100c), the 3D core's clock
+  *              at XO (19.2 MHz: slow, safe, no PLL)
+  *   5  reads   the 3D core: RBBM_STATUS and CP_ALWAYS_ON_COUNTER, which should count 19.2 MHz
++ *   6  asks    TrustZone (read-only): is the PAS service there, does it support image 13 (the GPU's zap)
++ *   7  reads   the GPU's SMMU (0x059a0000); sends streams 0/1 around translation (bypass) if needed
++ *   8  writes  the 3D core's registers as Linux's hw_init does for the A610, the SQE microcode
++ *              (a630_sqe.fw, from the ADT) and a ring in our memory, SECVID_TRUST_CNTL = 0 (no zap
++ *              shader: Linux's fallback), and starts the command processor
++ *   9  commands CP_ME_INIT
++ *  10  commands CP_MEM_WRITE of 0x600dc0de into a page of ours, and reads it back
+  * There is no chip-ID register on A6xx (the ID comes from the device tree); the counter ticking is
+  * the proof that the core is powered, clocked and reachable.
+  * guamnagpupanic=1 panics with a one-line summary at the end, so it stays on screen.
+@@ -28,8 +35,13 @@
+ #include <pexpert/pexpert.h>
+ #include <libkern/libkern.h>
+ #include <kern/debug.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <pexpert/device_tree.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern kern_return_t thread_terminate(thread_t);
+@@ -87,6 +99,81 @@
+ #define A6XX_CP_ALWAYS_ON_HI    (4u * 0x0981)
+ 
+ static vm_offset_t gcc, gpucc, gpu;
++static vm_offset_t smmu;
++#define GG_SMMU_PA      0x059a0000u     /* adreno_smmu, 0x10000 */
++
++/* SMMU (arm-smmu.h), global space 0 */
++#define SMMU_SCR0               0x000
++#define SMMU_IDR0               0x020
++#define SMMU_IDR1               0x024
++#define SMMU_SGFSR              0x048
++#define SMMU_SMR(n)             (0x800 + 4 * (n))
++#define SMMU_S2CR(n)            (0xc00 + 4 * (n))
++#define SMMU_S2CR_BYPASS        (1u << 16)
++#define SMMU_SMR_VALID          (1u << 31)
++
++/* more 3D core registers (a6xx.xml word offsets) */
++#define GW(n)                   (4u * (n))
++#define RBBM_GBIF_CLIENT_QOS    GW(0x0011)
++#define RBBM_GBIF_HALT          GW(0x0016)
++#define RBBM_INTERFACE_HANG     GW(0x001f)
++#define RBBM_INT_0_MASK         GW(0x0038)
++#define RBBM_PERFCTR_CNTL       GW(0x0500)
++#define RBBM_PERFCTR_BUSY_MASK  GW(0x050b)
++#define CP_RB_BASE              GW(0x0800)
++#define CP_RB_CNTL              GW(0x0802)
++#define CP_RB_RPTR_ADDR         GW(0x0804)
++#define CP_RB_RPTR              GW(0x0806)
++#define CP_RB_WPTR              GW(0x0807)
++#define CP_SQE_CNTL             GW(0x0808)
++#define CP_HW_FAULT             GW(0x0821)
++#define CP_INTERRUPT_STATUS     GW(0x0823)
++#define CP_PROTECT_STATUS       GW(0x0824)
++#define CP_SQE_INSTR_BASE       GW(0x0830)
++#define CP_MEM_POOL_DBG_ADDR    GW(0x090e)
++#define CP_ROQ_THRESHOLDS_1     GW(0x08c1)
++#define CP_ROQ_THRESHOLDS_2     GW(0x08c2)
++#define CP_MEM_POOL_SIZE        GW(0x08c3)
++#define CP_PERFCTR_CP_SEL0      GW(0x08d0)
++#define CP_AHB_CNTL             GW(0x098d)
++#define UCHE_WRITE_RANGE_MAX    GW(0x0e05)
++#define UCHE_WRITE_THRU_BASE    GW(0x0e07)
++#define UCHE_TRAP_BASE          GW(0x0e09)
++#define UCHE_GMEM_RANGE_MIN     GW(0x0e0b)
++#define UCHE_GMEM_RANGE_MAX     GW(0x0e0d)
++#define UCHE_CACHE_WAYS         GW(0x0e17)
++#define UCHE_FILTER_CNTL        GW(0x0e18)
++#define UCHE_CLIENT_PF          GW(0x0e19)
++#define GBIF_QSB_SIDE0          GW(0x3c03)
++#define GBIF_HALT               GW(0x3c45)
++#define PC_DBG_ECO_CNTL         GW(0x9e00)
++#define RBBM_SECVID_TRUST_CNTL  GW(0xf400)
++#define RBBM_SECVID_TSB_BASE    GW(0xf800)
++#define RBBM_SECVID_TSB_SIZE    GW(0xf802)
++#define RBBM_SECVID_TSB_CNTL    GW(0xf803)
++static const uint16_t addr_mode_regs[] = { 0x0842, 0x0c01, 0x8601, 0x8e05, 0x9e01, 0xbe05, 0xa601, 0x9601, 0x0e00, 0xae01,
++	                                   0xb601, 0xf810 };
++
++/* PM4 */
++#define CP_MEM_WRITE            0x3d
++#define CP_ME_INIT              0x48
++#define RB_CNTL_VALUE           (12u | 2u << 8 | 1u << 27)      /* 32 KiB ring, no rptr shadow */
++#define RING_BYTES              0x8000u
++#define RING_WORDS              (RING_BYTES / 4)
++
++/* our DMA block: ring at 0, SQE at 0x8000, scratch page at 0x18000 */
++#define DMA_BYTES               0x20000u
++#define DMA_SQE                 0x8000u
++#define DMA_SCRATCH             0x18000u
++static vm_offset_t dma_va;
++static uint64_t dma_pa;
++static uint32_t ring_at, ring_sent;
++
++/* TrustZone (SMCCC SiP, as Linux's qcom_scm) */
++#define SCM_64                  (1ull << 30)
++#define SCM_SIP                 (2ull << 24)
++#define SCM_CALL(svc, cmd)      ((uint64_t)(svc) << 8 | (cmd))
++#define PAS_GPU                 13
+ static char gg_sum[160];
+ 
+ static uint32_t
+@@ -270,6 +357,243 @@
+ }
+ 
+ static void
++wr64(vm_offset_t a, uint64_t v)
++{
++	wr(a, (uint32_t)v);
++	wr(a + 4, (uint32_t)(v >> 32));
++}
++
++static int64_t
++scm(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t *ans)
++{
++	register uint64_t x0 __asm__("x0") = SCM_64 | SCM_SIP | fn;
++	register uint64_t x1 __asm__("x1") = arginfo;
++	register uint64_t x2 __asm__("x2") = a0;
++	register uint64_t x3 __asm__("x3") = 0;
++	register uint64_t x4 __asm__("x4") = 0;
++	register uint64_t x5 __asm__("x5") = 0;
++	register uint64_t x6 __asm__("x6") = 0;
++	register uint64_t x7 __asm__("x7") = 0;
++	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
++	    : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	*ans = x1;
++	return (int64_t)x0;
++}
++
++static void
++step6_tz(void)
++{
++	uint64_t ans = ~0ull;
++	say("6: ask TrustZone (no memory passed): is PAS there, does it take image 13 (the GPU zap)");
++	int64_t r = scm(SCM_CALL(6, 1), 1, SCM_64 | SCM_SIP | SCM_CALL(2, 7), &ans);
++	printf("GUAMNA GPU:   is_call_available(pas_is_supported): ret %lld answer %#llx\n", r, ans);
++	ans = ~0ull;
++	r = scm(SCM_CALL(2, 7), 1, PAS_GPU, &ans);
++	printf("GUAMNA GPU:   pas_is_supported(13): ret %lld answer %#llx (%s)\n", r, ans,
++	    r == 0 && ans == 1 ? "TrustZone would load a GPU zap" : "no / unknown");
++}
++
++static bool
++step7_smmu(void)
++{
++	say("7: read the GPU's SMMU, send GPU streams 0/1 around translation");
++	smmu = ml_io_map(GG_SMMU_PA, 0x10000);
++	uint32_t scr0 = rd(smmu + SMMU_SCR0), idr0 = rd(smmu + SMMU_IDR0), idr1 = rd(smmu + SMMU_IDR1);
++	unsigned nsmr = idr0 & 0xff;
++	printf("GUAMNA GPU:   smmu scr0 %#x idr0 %#x idr1 %#x sgfsr %#x, %u stream matches\n", scr0, idr0, idr1,
++	    rd(smmu + SMMU_SGFSR), nsmr);
++	int match = -1, free_slot = -1;
++	for (unsigned i = 0; i < nsmr && i < 16; i++) {
++		uint32_t smr = rd(smmu + SMMU_SMR(i)), s2cr = rd(smmu + SMMU_S2CR(i));
++		printf("GUAMNA GPU:   smr%u %#x s2cr %#x\n", i, smr, s2cr);
++		if ((smr & SMMU_SMR_VALID) && (smr & 0x7fff) == 0 && match < 0) {
++			match = (int)i;
++		}
++		if (!(smr & SMMU_SMR_VALID) && free_slot < 0) {
++			free_slot = (int)i;
++		}
++	}
++	int slot = match >= 0 ? match : free_slot;
++	if (slot < 0) {
++		printf("GUAMNA GPU:   no stream match slot free\n");
++		return !(scr0 & (1u << 10));    /* unmatched streams bypass when USFCFG = 0 */
++	}
++	wr(smmu + SMMU_S2CR(slot), SMMU_S2CR_BYPASS);
++	wr(smmu + SMMU_SMR(slot), SMMU_SMR_VALID | 1u << 16 | 0);       /* streams 0 and 1 */
++	uint32_t smr = rd(smmu + SMMU_SMR(slot)), s2cr = rd(smmu + SMMU_S2CR(slot));
++	bool ok = smr == (SMMU_SMR_VALID | 1u << 16) && (s2cr & 0x30000) == SMMU_S2CR_BYPASS;
++	printf("GUAMNA GPU:   slot %d -> smr %#x s2cr %#x: %s\n", slot, smr, s2cr, ok ? "GPU streams bypass the SMMU" :
++	    "the SMMU did not take it");
++	return ok;
++}
++
++static void
++dma_sync(uint32_t off, uint32_t len)
++{
++	flush_dcache64((addr64_t)(dma_pa + off), len, TRUE);
++}
++
++static uint32_t
++parity(uint32_t v)
++{
++	return 0x9669 >> (0xf & (v ^ v >> 4 ^ v >> 8 ^ v >> 12 ^ v >> 16 ^ v >> 20 ^ v >> 24 ^ v >> 28)) & 1;
++}
++
++static void
++ring(uint32_t w)
++{
++	((volatile uint32_t *)dma_va)[ring_at] = w;
++	ring_at = (ring_at + 1) % RING_WORDS;
++}
++
++static void
++pkt7(uint32_t op, uint32_t n)
++{
++	ring(7u << 28 | n | parity(n) << 15 | op << 16 | parity(op) << 23);
++}
++
++static bool
++ring_run(const char *what)
++{
++	uint32_t rptr = ~0u, st = ~0u;
++	dma_sync(0, RING_BYTES);
++	ring_sent = ring_at;
++	printf("GUAMNA GPU:   %s: wptr -> %u\n", what, ring_at);
++	delay(200000);
++	wr(gpu + CP_RB_WPTR, ring_at);
++	for (int i = 0; i < 2000 && (rptr != ring_at || (st & ~1u)); i++) {
++		delay(1000);
++		rptr = rd(gpu + CP_RB_RPTR);
++		st = rd(gpu + A6XX_RBBM_STATUS);
++	}
++	bool ok = rptr == ring_at && rd(gpu + CP_HW_FAULT) == 0;
++	printf("GUAMNA GPU:   %s: rptr %u/%u status %#x fault %#x cp_int %#x protect %#x int0 %#x sgfsr %#x %s\n", what, rptr,
++	    ring_at, st, rd(gpu + CP_HW_FAULT), rd(gpu + CP_INTERRUPT_STATUS), rd(gpu + CP_PROTECT_STATUS),
++	    rd(gpu + A6XX_RBBM_INT_0_STATUS), rd(smmu + SMMU_SGFSR), ok ? "DONE" : "NOT DONE");
++	snprintf(gg_sum, sizeof(gg_sum), "%s rptr %u/%u st %#x flt %#x", what, rptr, ring_at, st, rd(gpu + CP_HW_FAULT));
++	return ok;
++}
++
++static bool
++step8_start(void)
++{
++	DTEntry node;
++	void const *fw = NULL;
++	unsigned int fwlen = 0;
++
++	say("8: SQE microcode from the ADT, DMA memory, 3D core registers, start the command processor");
++	if (SecureDTLookupEntry(NULL, "/guamna-gpu", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "sqe", &fw, &fwlen) != kSuccess || fwlen < 64 || fwlen - 4 > DMA_SCRATCH - DMA_SQE) {
++		printf("GUAMNA GPU:   no SQE microcode in the ADT (/guamna-gpu sqe, %u bytes)\n", fwlen);
++		snprintf(gg_sum, sizeof(gg_sum), "no sqe fw in ADT");
++		return false;
++	}
++	if (kmem_alloc_contig(kernel_map, &dma_va, DMA_BYTES, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("GUAMNA GPU:   no contiguous memory\n");
++		return false;
++	}
++	dma_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)dma_va));
++	memcpy((void *)(dma_va + DMA_SQE), (const uint8_t *)fw + 4, fwlen - 4);   /* as adreno_fw_create_bo: skip word 0 */
++	dma_sync(0, DMA_BYTES);
++	printf("GUAMNA GPU:   sqe %u bytes (version word %#x), dma at pa %#llx\n", fwlen, *(const uint32_t *)fw, dma_pa);
++
++	/* hw_init (a6xx_gpu.c) for the A610, without clock gating, protection and the GMU's counters */
++	wr(gpu + GBIF_HALT, 0);
++	(void)rd(gpu + GBIF_HALT);
++	wr(gpu + RBBM_GBIF_HALT, 0);
++	(void)rd(gpu + RBBM_GBIF_HALT);
++	wr(gpu + RBBM_SECVID_TSB_CNTL, 0);
++	wr64(gpu + RBBM_SECVID_TSB_BASE, 0);
++	wr(gpu + RBBM_SECVID_TSB_SIZE, 0);
++	for (unsigned i = 0; i < sizeof(addr_mode_regs) / sizeof(addr_mode_regs[0]); i++) {
++		wr(gpu + GW(addr_mode_regs[i]), 1);
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		wr(gpu + GBIF_QSB_SIDE0 + 4 * i, 0x00071620);
++	}
++	wr(gpu + RBBM_GBIF_CLIENT_QOS, 3);
++	wr(gpu + RBBM_PERFCTR_BUSY_MASK, 0xffffffff);
++	wr64(gpu + UCHE_WRITE_RANGE_MAX, 0x0001fffffffff000ull + 0xfc0);
++	wr64(gpu + UCHE_TRAP_BASE, 0x0001fffffffff000ull);
++	wr64(gpu + UCHE_WRITE_THRU_BASE, 0x0001fffffffff000ull);
++	wr64(gpu + UCHE_GMEM_RANGE_MIN, 0x100000);
++	wr64(gpu + UCHE_GMEM_RANGE_MAX, 0x100000 + 0x21000 - 1);
++	wr(gpu + UCHE_FILTER_CNTL, 0x804);
++	wr(gpu + UCHE_CACHE_WAYS, 0x4);
++	wr(gpu + CP_ROQ_THRESHOLDS_2, 0x00800060);
++	wr(gpu + CP_ROQ_THRESHOLDS_1, 0x40201b16);
++	wr(gpu + CP_MEM_POOL_SIZE, 48);
++	wr(gpu + CP_MEM_POOL_DBG_ADDR, 47);
++	wr(gpu + PC_DBG_ECO_CNTL, 0x00080000);
++	wr(gpu + CP_AHB_CNTL, 1);
++	wr(gpu + RBBM_PERFCTR_CNTL, 1);
++	wr(gpu + CP_PERFCTR_CP_SEL0, 0);
++	wr(gpu + RBBM_INTERFACE_HANG, 1u << 30 | 0x3ffff);
++	wr(gpu + UCHE_CLIENT_PF, 1u << 7 | 1);
++	wr(gpu + RBBM_INT_0_MASK, 0);
++
++	wr64(gpu + CP_SQE_INSTR_BASE, dma_pa + DMA_SQE);
++	wr64(gpu + CP_RB_BASE, dma_pa);
++	wr(gpu + CP_RB_CNTL, RB_CNTL_VALUE);
++	printf("GUAMNA GPU:   sqe_base %#x:%#x rb_base %#x rb_cntl %#x\n", rd(gpu + CP_SQE_INSTR_BASE + 4),
++	    rd(gpu + CP_SQE_INSTR_BASE), rd(gpu + CP_RB_BASE), rd(gpu + CP_RB_CNTL));
++
++	uint32_t trust = rd(gpu + RBBM_SECVID_TRUST_CNTL);
++	say("8: SECVID_TRUST_CNTL = 0 (out of secure mode without a zap shader, Linux's fallback)");
++	wr(gpu + RBBM_SECVID_TRUST_CNTL, 0);
++	printf("GUAMNA GPU:   secvid_trust_cntl %#x -> %#x\n", trust, rd(gpu + RBBM_SECVID_TRUST_CNTL));
++
++	say("8: start the command processor (CP_SQE_CNTL = 1)");
++	wr(gpu + CP_SQE_CNTL, 1);
++	delay(20000);
++	printf("GUAMNA GPU:   alive after it: status %#x fault %#x cp_int %#x rptr %u sgfsr %#x\n", rd(gpu + A6XX_RBBM_STATUS),
++	    rd(gpu + CP_HW_FAULT), rd(gpu + CP_INTERRUPT_STATUS), rd(gpu + CP_RB_RPTR), rd(smmu + SMMU_SGFSR));
++	snprintf(gg_sum, sizeof(gg_sum), "cp started, fault %#x", rd(gpu + CP_HW_FAULT));
++	return true;
++}
++
++static bool
++step9_me_init(void)
++{
++	say("9: first command: CP_ME_INIT");
++	pkt7(CP_ME_INIT, 8);
++	ring(0x0000002f);
++	ring(0x00000003);
++	ring(0x20000000);
++	for (int i = 0; i < 5; i++) {
++		ring(0);
++	}
++	bool ok = ring_run("me_init");
++	if (ok) {
++		printf("GUAMNA GPU:   THE ADRENO 610 TAKES COMMANDS\n");
++	}
++	return ok;
++}
++
++static bool
++step10_write(void)
++{
++	volatile uint32_t *scratch = (volatile uint32_t *)(dma_va + DMA_SCRATCH);
++	say("10: command a write of 0x600dc0de into our memory");
++	scratch[0] = 0x12345678;
++	dma_sync(DMA_SCRATCH, 64);
++	pkt7(CP_MEM_WRITE, 3);
++	ring((uint32_t)(dma_pa + DMA_SCRATCH));
++	ring((uint32_t)((dma_pa + DMA_SCRATCH) >> 32));
++	ring(0x600dc0de);
++	bool ran = ring_run("mem_write");
++	delay(10000);
++	dma_sync(DMA_SCRATCH, 64);
++	uint32_t v = scratch[0];
++	bool ok = v == 0x600dc0de;
++	printf("GUAMNA GPU:   scratch reads %#x: %s\n", v, ok ? "THE ADRENO 610 WRITES OUR MEMORY ON COMMAND" :
++	    "not written");
++	snprintf(gg_sum, sizeof(gg_sum), "mem_write ran %d, scratch %#x %s", ran, v, ok ? "GPU WROTE MEMORY" : "");
++	return ok;
++}
++
++static void
+ gg_thread(void *arg, wait_result_t wr_unused __unused)
+ {
+ 	int steps = (int)(uintptr_t)arg, stop = 0, at = 0;
+@@ -280,7 +604,7 @@
+ 	gcc = ml_io_map(GG_GCC_PA, 0x80000);
+ 	gpucc = ml_io_map(GG_GPUCC_PA, 0x9000);
+ 	gpu = ml_io_map(GG_GPU_PA, 0x40000);
+-	printf("GUAMNA GPU: Adreno 610 phase 1, steps 1..%d\n", steps);
++	printf("GUAMNA GPU: Adreno 610, steps 1..%d\n", steps);
+ 	if (steps >= 1) {
+ 		at = 1;
+ 		step1_read();
+@@ -300,8 +624,31 @@
+ 	if (ok && steps >= 5) {
+ 		at = 5;
+ 		ok = step5_core();
+-	} else if (!ok) {
+-		snprintf(gg_sum, sizeof(gg_sum), "stopped in step %d", at);
++	}
++	if (ok && steps >= 6) {
++		at = 6;
++		step6_tz();
++	}
++	if (ok && steps >= 7) {
++		at = 7;
++		ok = step7_smmu();
++	}
++	if (ok && steps >= 8) {
++		at = 8;
++		ok = step8_start();
++	}
++	if (ok && steps >= 9) {
++		at = 9;
++		ok = step9_me_init();
++	}
++	if (ok && steps >= 10) {
++		at = 10;
++		ok = step10_write();
++	}
++	if (!ok && at < 9) {
++		char prev[160];
++		strlcpy(prev, gg_sum, sizeof(prev));
++		snprintf(gg_sum, sizeof(gg_sum), "stopped in step %d (%s)", at, prev);
+ 	}
+ 	printf("GUAMNA GPU: done (step %d, %s): %s\n", at, ok ? "ok" : "FAILED", gg_sum);
+ 	if (stop) {

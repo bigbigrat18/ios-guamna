@@ -415,6 +415,11 @@ def build_guamna(seed=None):
     if touch_fw:
         hw.append(node('guamna-touch', [ph(), ('compatible', cstr('himax,hx83102d')),
                                         ('firmware', open(touch_fw, 'rb').read())]))
+    # Adreno 610 SQE microcode (bsd/dev/guamna_gpu.c loads it). Same rule as above.
+    gpu_sqe = os.environ.get('GUAMNA_GPU_SQE')
+    if gpu_sqe:
+        hw.append(node('guamna-gpu', [ph(), ('compatible', cstr('qcom,adreno-610.0')),
+                                      ('sqe', open(gpu_sqe, 'rb').read())]))
     if None not in (g['spmi_core'], g['spmi_obsrvr'], g['spmi_cnfg']):
         hw.append(node('guamna-spmi', [ph(), ('compatible', cstr('qcom,spmi-pmic-arb')),
                                        ('reg', reg(g['spmi_core']) + reg(g['spmi_obsrvr']) +
