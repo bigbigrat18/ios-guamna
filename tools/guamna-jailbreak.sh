@@ -54,9 +54,10 @@ for f in postinst prerm postrm preinst triggers conffiles; do
 		install -m 0755 -o 0 -g 0 "$D/control/$f" "$INFO/$PKG.$f"
 	fi
 done
-# (one blank line between entries: the bootstrap's file may or may not end with one)
+# (a blank line between entries, always: an extra one is harmless, a missing one glued Sileo's entry to the
+# one before, "duplicate value for 'Package' field", and broke dpkg and every install from Sileo)
 STATUS="$JB/Library/dpkg/status"
-[ -z "$(tail -c 2 "$STATUS" | tr -d '\n')" ] && [ "$(tail -c 2 "$STATUS" | wc -l)" = 2 ] || echo >> "$STATUS"
+printf '\n' >> "$STATUS"
 awk -v status="Status: install ok installed" '{ print } /^Package:/ { print status }' "$D/control/control" | sed '/^$/d' >> "$STATUS"
 
 # The app where LaunchServices looks at the first boot.
