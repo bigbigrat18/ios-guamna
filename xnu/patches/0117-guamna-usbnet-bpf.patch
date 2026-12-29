@@ -1,0 +1,40 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -29,6 +29,7 @@
+ #include <net/if_types.h>
+ #include <net/ethernet.h>
+ #include <net/if_ether.h>
++#include <net/bpf.h>
+ #include <net/ether_if_module.h>
+ #include <net/kpi_interface.h>
+ #include <net/kpi_protocol.h>
+@@ -749,6 +750,7 @@
+ 		stats.packets_in = 1;
+ 		stats.bytes_in = len;
+ 		ud.rx_frames++;
++		bpf_tap_in(ud.ifp, 0, m, frame_header, ETHER_HDR_LEN);
+ 		ifnet_input(ud.ifp, m, &stats);
+ 	} else if (m != NULL) {
+ 		mbuf_freem(m);
+@@ -943,6 +945,7 @@
+ 		printf("SWEET USB: out %zu bytes (configured %d, NCM alt %u, queued %u, busy %d)\n",
+ 		    (size_t)mbuf_pkthdr_len(m), ud.configured, ud.ncm_alt, ud.txq_count, ud.ntx_busy);
+ 	}
++	bpf_tap_out(ifp, 0, m, NULL, 0);
+ 	lck_mtx_lock(ud.lock);
+ 	if (ud.txq_count == UD_TXQ || !ud.configured) {
+ 		lck_mtx_unlock(ud.lock);
+@@ -1070,6 +1073,13 @@
+ 	if (ud_ncm) {
+ 		/* (running: the stack sends nothing through an interface that is not; configd brings it up) */
+ 		ifnet_set_flags(ud.ifp, IFF_RUNNING, IFF_RUNNING);
++		/*
++		 * BPF: IPConfiguration's DHCP client sends and receives through /dev/bpf (it has no address
++		 * yet); the stack does not attach or tap a KPI interface by itself (IONetworkingFamily does it
++		 * for its drivers). Without it en2 had a DHCP service and never sent a DISCOVER.
++		 */
++		errno_t be = bpf_attach(ud.ifp, DLT_EN10MB, sizeof(struct ether_header), NULL, NULL);
++		printf("SWEET USB: en2 BPF attach %d\n", be);
+ 		sweet_usbnet_publish("en", 2, ud_phone_mac);
+ 		printf("SWEET USB: en2 attached (NCM), left to configd\n");
+ 		return;
