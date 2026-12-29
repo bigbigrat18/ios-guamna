@@ -11,5 +11,5 @@ exports:
                    _memcmp, _memcpy, _memset, _open, _posix_spawn, _posix_spawn_file_actions_adddup2,
                    _posix_spawn_file_actions_init, _printf, _puts, _sleep, _snprintf, _strcmp,
                    _strcspn, _strerror, _strlcpy, _strlen, _strncmp, _strstr, _sysctlbyname,
-                   _usleep, _waitpid, _write ]
+                   _usleep, _waitpid, _write, _dlopen, _dlsym, _fork, __exit ]
 ...

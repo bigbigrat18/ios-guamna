@@ -6,6 +6,7 @@
  *     (tools/guamna-jailbreak.sh, iosroot.yml), run it (no password prompt), then give mobile and
  *     root the password "alpine". The script deletes itself, so this happens once.
  *   - boot-arg guamnagltest=1: wait for the kernel's GPU service and run /guamna/bin/gl_test.
+ *   - boot-arg sweetusb=4: make sure the USB network interface en2 has a DHCP service (guamna-net.h).
  */
 #include <IOKit/IOKitLib.h>
 #include <fcntl.h>
@@ -17,6 +18,7 @@
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "guamna-net.h"
 
 static void
 victim(char *out, size_t room)
@@ -109,6 +111,9 @@ main(int argc, char **argv)
 		dprintf(console, "GUAMNA RUN: standing in for %s\n", original);
 	}
 	jailbreak_first_boot(console);
+	if (boot_arg("sweetusb=4") && console >= 0) {
+		net_setup_background(console);
+	}
 	if (!boot_arg("guamnagltest=1")) {
 		if (console >= 0) {
 			dprintf(console, "GUAMNA RUN: now %s\n", original);
