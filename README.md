@@ -27,8 +27,11 @@ quick taps, multi-touch, tap to wake). You can unlock it, open apps and go throu
 | GUI | Lock screen, home screen, Settings, Control Center |
 | Identity | iPhone X (`iPhone10,3` / `D22AP`), gesture UI, "iOS" (not iPadOS) |
 | GPU | **Adreno 610 renders the UI** (`guamnagl=1`): our own GPU bring-up (clocks, power, SMMU page tables, microcode, ring) + HakiOS's `HakiosGPU` service, Mesa 25 freedreno/OSMesa built for iOS, and an EAGLContext replacement injected into backboardd. Needs `glenv=FD_MESA_DEBUG=sysmem` (the tiled GMEM path faults on A610). No GPU hang recovery yet |
-| Jailbreak | **Sileo + Procursus (rootless) baked into the root image**: bootstrap at `/var/jb`, Sileo 2.5.1 on the home screen, `sudo`, SSH packages. The kernel accepts ad-hoc signatures; the bootstrap's first-boot setup runs once from the kernel's `guamnarun` hook. Sileo can't download anything until Wi-Fi works |
+| Jailbreak | **Sileo + Procursus (rootless) baked into the root image**: bootstrap at `/var/jb`, Sileo 2.5.1 on the home screen, `sudo`, SSH packages. The kernel accepts ad-hoc signatures; the bootstrap's first-boot setup runs once from the kernel's `guamnarun` hook. With `sweetusb=4` Sileo downloads over the PC's internet (below) |
 | Logs over USB | `sweetusb=3`: the phone is a USB serial port (CDC-ACM) streaming the kernel log; `tools/guamna-log.ps1` saves it on Windows |
+| Keyboard from the PC | The same serial port takes keystrokes: `tools/guamna-type.ps1` types into the phone, which sees a USB hardware keyboard (the on-screen keyboard is very slow) |
+| Internet over USB | **Works.** `sweetusb=4` adds a USB network adapter (CDC-NCM, Windows' built-in driver) next to the serial port; iOS sees it as Ethernet (`en2`) and gets an address by DHCP. `tools/guamna-share.ps1` (admin) shares the PC's internet with it through Windows Internet Connection Sharing. Only with `fastboot boot` (USB does not come up when flashed) |
+| Wi-Fi | Not yet (WCN39xx, firmware runs on the modem DSP) |
 
 **Not working yet:** Wi-Fi, Bluetooth, cellular, audio, camera, sensors, hardware buttons (tap the screen to wake it),
 battery readout, GPU hang recovery, GMEM rendering on the GPU. Some home-screen icons may still be blank and the dock
@@ -70,7 +73,7 @@ gh workflow run mesa.yml -R YOU/ios-guamna -f job=mesa
 
 # boot image from the latest kernel + that Mesa run (GPU UI, USB log)
 gh workflow run shim.yml -R YOU/ios-guamna -f payload=kernel -f gpu_files_run=MESA_RUN_ID \
-  -f cmdline="debug=0xc serial=3 keepsyms=1 -noprogress rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 sweetsample=- sweetfb_hz=60 cpus=8 guamnagpu=12 guamnagpupanic=0 guamnagl=1 glenv=FD_MESA_DEBUG=sysmem sweetusb=3 sweetfb_noconsole=1"
+  -f cmdline="debug=0xc serial=3 keepsyms=1 -noprogress rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 sweetsample=- sweetfb_hz=60 cpus=8 guamnagpu=12 guamnagpupanic=0 guamnagl=1 glenv=FD_MESA_DEBUG=sysmem sweetusb=4 sweetfb_noconsole=1"
 
 # iOS root: downloads the iPhone X 16.7.16 IPSW from Apple inside CI (never committed);
 # adds the Procursus bootstrap + Sileo (fetched in CI, SHA-256 pinned); -f jailbreak=false for a stock root
@@ -106,7 +109,8 @@ image (keep your backup of `boot_b`).
 | `sweetfb_hz=60` | How often the kernel copies the frame to the panel (20–60) |
 | `sweetfb_noconsole=1` | Stop drawing kernel text once the GUI shows its first frame (the USB log still gets everything) |
 | `guamnagpu=12 guamnagl=1 glenv=FD_MESA_DEBUG=sysmem` | Bring the Adreno up and have CoreAnimation render on it (needs the Mesa files from `mesa.yml`) |
-| `sweetusb=3` | Kernel log as a USB serial port; run `powershell -ExecutionPolicy Bypass -File tools\guamna-log.ps1` on the PC |
+| `sweetusb=3` | Kernel log as a USB serial port; run `powershell -ExecutionPolicy Bypass -File tools\guamna-log.ps1` on the PC (or `guamna-type.ps1` to also type on the phone) |
+| `sweetusb=4` | As 3, plus a USB network adapter: internet from the PC with `tools\guamna-share.ps1` (admin) |
 | `consolefilter=WORD,...` | On screen, only log lines containing one of the words (`=1`: GPU/crash defaults) |
 | `gltrace=N-M`, `glframes=1`, ... | GL call tracing in backboardd (list at the top of `gpu/eagl/eagl.c`) |
 | `guamnatouch=0` | Disable the touch driver |
@@ -125,7 +129,7 @@ image (keep your backup of `boot_b`).
 | `tools/mkiosroot.sh`, `sweet-root-tweaks.py` | Build and tweak the HFS+ iOS root |
 | `tools/fdt-survey.py`, `isa-scan.py` | Read the phone's live device tree; check the kernel for non-ARMv8.0 instructions |
 | `.github/workflows/` | `xnu.yml` kernel, `shim.yml` boot image, `mesa.yml` Mesa + GL library (and `job=crash`: name a crash's shared-cache addresses), `iosroot.yml` root image, `split-root.yml` root in parts |
-| `tools/guamna-log.ps1`, `sweet-crash.py` | Save the USB log on Windows; symbolicate `CRASH` lines |
+| `tools/guamna-log.ps1`, `guamna-type.ps1`, `guamna-share.ps1`, `sweet-crash.py` | Save the USB log on Windows; type on the phone from the PC; share the PC's internet over USB; symbolicate `CRASH` lines |
 | `docs/PORTING_GUAMNA.md` | What differs from sweet and how each part was ported |
 | `docs/README-sweet.md` | The original ios-sweet README (Redmi Note 10 Pro) |
 | `NOTES.md` | Engineering log: every boot, CI run, result and decision |
@@ -153,6 +157,10 @@ Not in git: partition backups, live device trees, Apple firmware and root images
 | 0107, 0109 | Touch: no false lifts between reports; interrupt pulses latched in the TLMM (quick taps) |
 | 0108 | Tap to wake: a touch while the display sleeps is a side-button press |
 | 0110 | Boot files written under a lock (the jailbreak hook raced backboardd's write on a fresh root) |
+| 0111 | CPU frequency: both clusters to their top speed through the cpufreq-hw block (they were at 300 MHz / 1.3 GHz) |
+| 0112–0113 | Keystore stand-in logs each call kind a few times only; process sampler interval/count boot-args |
+| 0114 | Hardware keyboard over the USB serial port (`guamna-type.ps1`) |
+| 0115–0117 | Internet over USB (`sweetusb=4`): CDC-NCM function, IOKit objects so configd sees `en2`, interface running, BPF for the DHCP client |
 
 The device tree (`tools/mkadt.py`) also has stub `wlan`/`bluetooth` nodes with made-up MAC addresses: without them
 MobileGestalt waits forever for a Wi-Fi interface and a fresh root never gets past the Apple logo.
