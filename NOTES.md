@@ -534,3 +534,9 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
      cpu_init, before arm_vm_init.
   5. panic hook at top of panic_trap_to_debugger: va_copy + _doprnt(fmt, &copy, sweet_early_putc, 16).
   Verify with tools/xnu-cc.py (compile+symbols) and patch-order simulation before the single CI run.
+
+**2026-12-29 open items (user report / findings):**
+- **Long-press doesn't work** ("can't really hold" on touch). Guess (unverified): 0107's 120 ms no-points timeout lifts a finger that's held still if the Himax controller stops reporting a stationary touch -> a hold becomes a tap; likely also why long-pressing the lock screen did nothing. Next: boot with guamnatouchlog, hold a finger still, check the report cadence; then lift only on an explicit 0-point report (INT low) or a much longer timeout.
+- **Wallpaper menu empty:** PosterBoard aborts at launch (uncaught ObjC exception from a main-queue block; symbolicated by mesa crash run 52434411244: abort <- objc_terminate <- _dispatch_main_queue_drain). Exception reason/throwing frame not captured yet: ask for /var/mobile/Library/Logs/CrashReporter/PosterBoard*.ips. All poster .appex are on disk (CollectionsPoster in WallpaperKit.framework etc.). The LaunchServices store isn't under /var/containers/Data/System (move found nothing, no change); iOS 16 has it under /var/mobile/Containers/Data/InternalDaemon/*/Library/Caches (unverified).
+- mobile's HOME = /var/jb/var/mobile; neofetch config via XDG_CONFIG_HOME=/var/mobile/.config in /var/jb/etc/zshenv (works). Installed on the phone: TrollStore Lite 2.1.1, Filza 5.0.1-8, NewTerm 3 beta1, neofetch; removed libkrw0/libdimentio0/shshd (no krw plugin). Repos added: tigi + chariz as [trusted=yes].
+- Uptime shows ~20816 days: kern.boottime not set by the kernel.
