@@ -5,10 +5,10 @@ $log = Join-Path ([Environment]::GetFolderPath('Desktop')) ("guamna-log-" + (Get
 Write-Host "Saving to $log"
 while ($true) {
     $port = $null
-    Write-Host "Waiting for the phone's serial port (VID 1209 PID 0002)..."
+    Write-Host "Waiting for the phone's serial port (VID 1209 PID 0002 or 0003)..."
     while (-not $port) {
         foreach ($d in Get-CimInstance Win32_PnPEntity) {
-            if ($d.PNPDeviceID -like '*VID_1209&PID_0002*' -and $d.Name -match '\((COM\d+)\)') { $port = $Matches[1] }
+            if ($d.PNPDeviceID -like '*VID_1209&PID_000[23]*' -and $d.Name -match '\((COM\d+)\)') { $port = $Matches[1] }
         }
         if (-not $port) { Start-Sleep -Seconds 1 }
     }
