@@ -1,0 +1,47 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -779,6 +779,13 @@
+ 	const uint8_t *b = (const uint8_t *)(ud.dma + UD_NRX);
+ 	static unsigned bad;
+ 
++	static unsigned said;
++	if (said < 24) {
++		said++;
++		printf("SWEET USB: NCM rx %u bytes (TRB %08x %08x): %02x %02x %02x %02x len %u ndp %u | %02x %02x %02x %02x %02x %02x %02x %02x\n",
++		    len, t[2], t[3], b[0], b[1], b[2], b[3], len >= 12 ? ud_le16(b + 8) : 0, len >= 12 ? ud_le16(b + 10) : 0,
++		    b[12], b[13], b[14], b[15], b[16], b[17], b[18], b[19]);
++	}
+ 	if (len >= 12 && memcmp(b, "NCMH", 4) == 0) {
+ 		uint32_t ndp = ud_le16(b + 10);
+ 		for (int guard = 0; ndp != 0 && guard < 8; guard++) {
+@@ -796,6 +803,8 @@
+ 				}
+ 				if (off + dlen <= len) {
+ 					ud_input_frame(b + off, dlen);
++				} else if (bad++ < 8) {
++					printf("SWEET USB: NCM datagram %u+%u past the NTB (%u)\n", off, dlen, len);
+ 				}
+ 			}
+ 			ndp = ud_le16(b + ndp + 6);
+@@ -928,6 +937,12 @@
+ static errno_t
+ ud_if_output(ifnet_t ifp, mbuf_t m)
+ {
++	static unsigned said;
++	if (said < 24) {
++		said++;
++		printf("SWEET USB: out %zu bytes (configured %d, NCM alt %u, queued %u, busy %d)\n",
++		    (size_t)mbuf_pkthdr_len(m), ud.configured, ud.ncm_alt, ud.txq_count, ud.ntx_busy);
++	}
+ 	lck_mtx_lock(ud.lock);
+ 	if (ud.txq_count == UD_TXQ || !ud.configured) {
+ 		lck_mtx_unlock(ud.lock);
+@@ -1053,6 +1068,8 @@
+ 	ifnet_set_lladdr(ud.ifp, ud_phone_mac, ETHER_ADDR_LEN);
+ #if defined(ARM64_BOARD_CONFIG_GUAMNA)
+ 	if (ud_ncm) {
++		/* (running: the stack sends nothing through an interface that is not; configd brings it up) */
++		ifnet_set_flags(ud.ifp, IFF_RUNNING, IFF_RUNNING);
+ 		sweet_usbnet_publish("en", 2, ud_phone_mac);
+ 		printf("SWEET USB: en2 attached (NCM), left to configd\n");
+ 		return;
