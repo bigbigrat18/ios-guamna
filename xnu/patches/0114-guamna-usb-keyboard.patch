@@ -1,0 +1,176 @@
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -26,6 +26,7 @@
+ #include "IOHIDEventServiceUserClient.h"
+ #include "IOHIDEvent.h"
+ #include "IOHIDKeys.h"
++#include "IOHIDDeviceKeys.h"
+ #include "IOHIDPrivateKeys.h"
+ #include "IOHIDUsageTables.h"
+ 
+@@ -375,6 +376,26 @@
+ };
+ OSDefineMetaClassAndStructors(SweetHIDTouch, IOHIDEventService);
+ 
++/*
++ * Keyboard: a USB-style keyboard (keyboard page usages) fed with text from the USB serial port
++ * (sweetusb=3, tools/guamna-type.ps1 on the PC). With a hardware keyboard attached UIKit hides
++ * the on-screen one.
++ */
++class SweetHIDKeyboard : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDKeyboard);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void key(UInt32 usage, bool down);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_GenericDesktop; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_GD_Keyboard; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 3; }
++	virtual OSString *getTransport() APPLE_KEXT_OVERRIDE { return OSString::withCString("USB"); }
++	virtual OSString *getProduct() APPLE_KEXT_OVERRIDE { return OSString::withCString("Sweet USB Keyboard"); }
++};
++OSDefineMetaClassAndStructors(SweetHIDKeyboard, IOHIDEventService);
++
++static SweetHIDKeyboard *gSweetKeyboard;
+ static SweetHIDButtons *gSweetButtons;
+ static SweetHIDTouch *gSweetTouch;
+ 
+@@ -559,3 +580,96 @@
+ 		gSweetTouch->touch(finger, down != 0, x, y);
+ 	}
+ }
++
++bool
++SweetHIDKeyboard::start(IOService *provider)
++{
++	if (!IOHIDEventService::start(provider)) {
++		return false;
++	}
++	/* An external keyboard, as a USB or Bluetooth one would be. */
++	setProperty(kIOHIDBuiltInKey, kOSBooleanFalse);
++	setProperty(kIOHIDCountryCodeKey, 0ULL, 32);
++	gSweetKeyboard = this;
++	registerService();
++	IOLog("SWEET HID: keyboard registered\n");
++	return true;
++}
++
++void
++SweetHIDKeyboard::key(UInt32 usage, bool down)
++{
++	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), kHIDPage_KeyboardOrKeypad, usage, down);
++
++	if (event) {
++		dispatchEvent(event);
++		event->release();
++	}
++}
++
++/*
++ * US layout: ASCII -> keyboard usage, bit 8 = needs shift. Control bytes from the PC script:
++ * 0x08 backspace, 0x09 tab, 0x0a/0x0d return, 0x1b escape, 0x1c-0x1f right/left/down/up.
++ */
++static UInt32
++sweet_kbd_usage(uint8_t c)
++{
++	static const char *const row = "1234567890";
++	if (c >= 'a' && c <= 'z') {
++		return 0x04 + (c - 'a');
++	}
++	if (c >= 'A' && c <= 'Z') {
++		return 0x100 | (0x04 + (c - 'A'));
++	}
++	for (int i = 0; i < 10; i++) {
++		if (c == (uint8_t)row[i]) {
++			return 0x1e + i;
++		}
++		if (c == (uint8_t)"!@#$%^&*()"[i]) {
++			return 0x100 | (0x1e + i);
++		}
++	}
++	static const struct {
++		uint8_t c;
++		UInt16 u;
++	} map[] = {
++		{ 0x08, 0x2a }, { 0x7f, 0x2a }, { 0x09, 0x2b }, { 0x0a, 0x28 }, { 0x0d, 0x28 }, { 0x1b, 0x29 },
++		{ 0x1c, 0x4f }, { 0x1d, 0x50 }, { 0x1e, 0x51 }, { 0x1f, 0x52 }, { ' ', 0x2c },
++		{ '-', 0x2d }, { '_', 0x12d }, { '=', 0x2e }, { '+', 0x12e }, { '[', 0x2f }, { '{', 0x12f },
++		{ ']', 0x30 }, { '}', 0x130 }, { '\\', 0x31 }, { '|', 0x131 }, { ';', 0x33 }, { ':', 0x133 },
++		{ '\'', 0x34 }, { '"', 0x134 }, { '`', 0x35 }, { '~', 0x135 }, { ',', 0x36 }, { '<', 0x136 },
++		{ '.', 0x37 }, { '>', 0x137 }, { '/', 0x38 }, { '?', 0x138 },
++	};
++	for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
++		if (map[i].c == c) {
++			return map[i].u;
++		}
++	}
++	return 0;
++}
++
++/* Bytes received on the USB serial port: type them. Called from the USB polling thread. */
++extern "C" void
++sweet_hid_text(const uint8_t *buf, uint32_t len)
++{
++	if (gSweetKeyboard == NULL) {
++		return;
++	}
++	for (uint32_t i = 0; i < len; i++) {
++		if (buf[i] == '\r' && i + 1 < len && buf[i + 1] == '\n') {
++			continue;
++		}
++		UInt32 u = sweet_kbd_usage(buf[i]);
++		if (u == 0) {
++			continue;
++		}
++		if (u & 0x100) {
++			gSweetKeyboard->key(kHIDUsage_KeyboardLeftShift, true);
++		}
++		gSweetKeyboard->key(u & 0xff, true);
++		gSweetKeyboard->key(u & 0xff, false);
++		if (u & 0x100) {
++			gSweetKeyboard->key(kHIDUsage_KeyboardLeftShift, false);
++		}
++	}
++}
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -73,6 +73,11 @@
+     "     'IOMatchCategory' = SweetHIDButtons;"
+     "   },"
+     "   {"
++    "     'IOClass'         = SweetHIDKeyboard;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDKeyboard;"
++    "   },"
++    "   {"
+     "     'IOClass'         = SweetHIDTouch;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetHIDTouch;"
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -39,6 +39,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void sweet_usb_probe(void);
++extern void sweet_hid_text(const uint8_t *buf, uint32_t len);
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ 
+@@ -593,6 +594,17 @@
+ 	ud_sync(UD_TRB_RX, 16);
+ 	uint32_t len = UD_FRAME_MAX - (t[2] & 0xffffff);
+ 	ud_sync(UD_RX, UD_FRAME_MAX);
++#if defined(ARM64_BOARD_CONFIG_GUAMNA)
++	if (ud_acm) {
++		/* Serial port input: typed on the hardware keyboard (SweetHID.cpp). */
++		if (len > 0 && len <= UD_FRAME_MAX) {
++			sweet_hid_text((const uint8_t *)(ud.dma + UD_RX), len);
++			ud.rx_frames++;
++		}
++		ud_rx_arm();
++		return;
++	}
++#endif
+ 	if (ud.ifp != NULL && len >= ETHER_HDR_LEN && len <= ETHER_MAX_LEN) {
+ 		/*
+ 		 * One mbuf with a 2 KiB cluster holds any frame. (mbuf_allocpacket
