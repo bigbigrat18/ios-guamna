@@ -1,0 +1,52 @@
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -10,7 +10,7 @@
+  * with tools/sweet-crash.py). A thread blocked in a syscall shows the
+  * syscall stub in pc and its caller in lr/bt.
+  *
+- * First sample 90 s after start, then every 120 s, 40 samples at most.
++ * First sample 90 s after start, then every 120 s, 40 samples at most (boot-args below change that).
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -70,11 +70,23 @@
+ 	if (sweet_sample_names[0] == '-') {
+ 		return;
+ 	}
+-	(void)tsleep(&chan, PZERO, "sweetsmp", 90 * hz);
+-	for (int i = 0; i < 40; i++) {
+-		printf("SMP --- sample %d\n", i);
++	/*
++	 * sweetsamplefirst=SEC (default 90), sweetsamplems=MS between samples (default 120000), sweetsamplen=N
++	 * (default 40): a fast setting (e.g. 1000 ms, 300 samples) makes it a poor man's profiler for a laggy
++	 * interaction (where the processes spend their time while it happens).
++	 */
++	uint32_t first = 90, ms = 120000, count = 40;
++	(void)PE_parse_boot_argn("sweetsamplefirst", &first, sizeof(first));
++	(void)PE_parse_boot_argn("sweetsamplems", &ms, sizeof(ms));
++	(void)PE_parse_boot_argn("sweetsamplen", &count, sizeof(count));
++	if (ms < 100) {
++		ms = 100;
++	}
++	(void)tsleep(&chan, PZERO, "sweetsmp", (int)first * hz);
++	for (uint32_t i = 0; i < count; i++) {
++		printf("SMP --- sample %u\n", i);
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
+-		(void)tsleep(&chan, PZERO, "sweetsmp", 120 * hz);
++		(void)tsleep(&chan, PZERO, "sweetsmp", (int)((uint64_t)ms * hz / 1000) ?: 1);
+ 	}
+ }
+ 
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -1022,7 +1022,9 @@
+ 			continue;
+ 		}
+ 		fp = get_saved_state_fp(ss);
+-		n = snprintf(line, sizeof(line), "SMP %s t%d pc 0x%llx lr 0x%llx sp 0x%llx bt", name, tn++,
++		/* R: on a CPU or runnable (TH_RUN), W: waiting */
++		n = snprintf(line, sizeof(line), "SMP %s t%d %c pc 0x%llx lr 0x%llx sp 0x%llx bt", name, tn++,
++		    (thread->state & TH_RUN) ? 'R' : 'W',
+ 		    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss));
+ 		for (int i = 0; i < 16 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
+ 			uint64_t frame[2];
