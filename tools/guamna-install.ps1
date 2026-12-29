@@ -20,10 +20,20 @@ $fix = @'
 export PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
 S=/var/jb/Library/dpkg/status
 # a "Package:" line right after a non-blank line starts a new entry: put the blank line back
-if awk 'p != "" && /^Package:/ { bad = 1 } { p = $0 } END { exit !bad }' "$S"; then
-    cp "$S" "$S.guamna-bak"
-    awk 'p != "" && /^Package:/ { print "" } { print; p = $0 }' "$S.guamna-bak" > "$S.new" && mv "$S.new" "$S"
+# (plain sh: the bootstrap has no awk)
+fixed=0
+prev=
+: > "$S.new"
+while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in Package:*) if [ -n "$prev" ]; then printf '\n' >> "$S.new"; fixed=1; fi ;; esac
+    printf '%s\n' "$line" >> "$S.new"
+    prev=$line
+done < "$S"
+if [ "$fixed" = 1 ]; then
+    cp "$S" "$S.guamna-bak" && mv "$S.new" "$S"
     echo "dpkg database repaired (backup: $S.guamna-bak)"
+else
+    rm -f "$S.new"
 fi
 dpkg -i "/var/mobile/Documents/$1" && echo "installed $1" || echo "dpkg failed (see above): nothing was removed"
 uicache -a >/dev/null 2>&1
