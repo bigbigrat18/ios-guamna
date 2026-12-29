@@ -7,6 +7,8 @@
  *     root the password "alpine". The script deletes itself, so this happens once.
  *   - boot-arg guamnagltest=1: wait for the kernel's GPU service and run /guamna/bin/gl_test.
  *   - boot-arg sweetusb=4: make sure the USB network interface en2 has a DHCP service (guamna-net.h).
+ *   - every boot: load the bootstrap's launch daemons (/var/jb/Library/LaunchDaemons: sshd ...), which
+ *     launchd does not know of (a rootless jailbreak loads them itself), in the background after 30 s.
  */
 #include <IOKit/IOKitLib.h>
 #include <fcntl.h>
@@ -113,6 +115,21 @@ main(int argc, char **argv)
 	jailbreak_first_boot(console);
 	if (boot_arg("sweetusb=4") && console >= 0) {
 		net_setup_background(console);
+	}
+	if (access("/var/jb/Library/LaunchDaemons", F_OK) == 0) {
+		pid_t pid = fork();
+		if (pid == 0) {
+			if (fork() == 0) {
+				int status = shell(console, "sleep 30; for p in /var/jb/Library/LaunchDaemons/*.plist; do "
+				    "launchctl load -w \"$p\" 2>&1 | head -2; done; echo \"GUAMNA RUN: loaded $(ls /var/jb/Library/LaunchDaemons | wc -l) bootstrap daemons\"");
+				(void)status;
+				_exit(0);
+			}
+			_exit(0);
+		}
+		if (pid > 0) {
+			waitpid(pid, NULL, 0);
+		}
 	}
 	if (!boot_arg("guamnagltest=1")) {
 		if (console >= 0) {
